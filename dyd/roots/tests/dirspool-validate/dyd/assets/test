@@ -1,0 +1,59 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Validate E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-validate.XXXXXXXX")
+trap 'rm -rf "$root"' 0
+spool="$root/spool"
+mkdir -p "$spool/inbox" "$root/matrix" "$root/job-cap" "$root/worker-cap"
+cat > "$root/matrix/job.yaml" <<'YAML'
+command: [sh, -c, 'echo "$SIDE:$SEED"']
+resources: {cpu: 1, memory: 1MiB}
+limits: {concurrency: 1, cpu: 1, memory: 1MiB}
+matrix:
+  dimensions: {SIDE: [north, south], SEED: [1, 2]}
+  exclude: [{SIDE: south, SEED: 2}]
+YAML
+cat > "$root/job-cap/job.yaml" <<'YAML'
+command: [echo, should-not-run]
+resources: {cpu: 2, memory: 1MiB}
+limits: {cpu: 1}
+YAML
+cat > "$root/worker-cap/job.yaml" <<'YAML'
+command: [echo, should-not-run]
+resources: {cpu: 3, memory: 1MiB}
+YAML
+
+cp "$root/matrix/job.yaml" "$root/original.yaml"
+result=$(dirspool validate "$root/matrix") || fail 'valid matrix did not pass preflight'
+printf '%s\n' "$result" | grep -Fq 'Valid project: 3 tasks.' || fail 'preflight did not report filtered task count'
+[ "$(ls -A "$root/matrix")" = job.yaml ] || fail 'preflight added files to the project'
+cmp -s "$root/original.yaml" "$root/matrix/job.yaml" || fail 'preflight rewrote job.yaml'
+
+status=0
+result=$(dirspool validate "$root/job-cap" 2>&1) || status=$?
+[ "$status" -eq 1 ] || fail 'preflight accepted an impossible job cap'
+printf '%s\n' "$result" | grep -Fq 'exceeds job limits.cpu' || fail 'missing job cap diagnostic'
+result=$(dirspool validate "$root/worker-cap") || fail 'preflight applied worker limits'
+printf '%s\n' "$result" | grep -Fq 'Valid project: 1 task.' || fail 'preflight did not report the single task'
+
+for name in matrix job-cap worker-cap; do
+    mv "$root/$name" "$spool/inbox/$name"
+done
+dirspool run "$spool" --until-empty --max-tasks 2 --max-cpu 2 --max-memory 2MiB || fail 'worker did not drain'
+
+set -- "$spool/outbox/"*-matrix/status.json
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$1" || fail 'worker did not accept the validated matrix'
+grep -Eq '"succeeded"[[:space:]]*:[[:space:]]*3' "$1" || fail 'worker did not resolve the same task count'
+set -- "$spool/outbox/"*-job-cap/status.json
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1" || fail 'worker accepted an impossible job cap'
+grep -Fq 'exceeds job limits.cpu' "$1" || fail 'worker and preflight did not report the same job cap error'
+set -- "$spool/outbox/"*-worker-cap/status.json
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1" || fail 'worker accepted a task exceeding its limits'
+grep -Fq 'exceeds worker limits' "$1" || fail 'worker did not report its own capacity error'
+
+printf '%s\n' 'Dirspool validate E2E passed'

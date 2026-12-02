@@ -1,0 +1,83 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Continuous worker E2E: %s\n' "$*" >&2
+    if [ -f "$root/worker.log" ]; then
+        tail -n 40 "$root/worker.log" >&2
+    fi
+    exit 1
+}
+
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-continuous.XXXXXXXX")
+spool="$root/spool"
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$root"
+}
+trap cleanup 0
+
+wait_for() {
+    description=$1
+    shift
+    checks=0
+    until "$@"; do
+        kill -0 "$worker" 2>/dev/null || fail "worker exited while waiting for $description"
+        checks=$((checks + 1))
+        [ "$checks" -lt 100 ] || fail "timed out waiting for $description"
+        sleep 0.05
+    done
+}
+
+expect_locked() {
+    status=0
+    output=$("$bin" run "$spool" --until-empty 2>&1) || status=$?
+    [ "$status" -eq 1 ] || fail "second worker exited with status $status: $output"
+    printf '%s\n' "$output" | grep -Fq 'another worker holds the spool lock' || fail 'idle worker did not retain the spool lock'
+}
+
+submit() {
+    name=$1
+    mkdir "$root/$name"
+    printf '%s\n' "$2" > "$root/$name/job.yaml"
+    mv "$root/$name" "$spool/inbox/$name"
+}
+
+has_outcome() {
+    expected=$2
+    set -- "$spool/outbox/"*-"$1"/status.json
+    [ "$#" -eq 1 ] && [ -f "$1" ] && grep -Eq "\"outcome\"[[:space:]]*:[[:space:]]*\"$expected\"" "$1"
+}
+
+"$bin" run "$spool" --max-tasks 1 --max-cpu 1 --max-memory 1GiB > "$root/worker.log" 2>&1 &
+worker=$!
+wait_for 'empty spool startup' test -d "$spool/outbox"
+expect_locked
+
+submit first 'command: [echo, first]'
+wait_for 'first job completion' has_outcome first succeeded
+expect_locked
+
+submit invalid 'command: []'
+wait_for 'visible rejection' has_outcome invalid rejected
+submit second 'command: [echo, second]'
+wait_for 'second job completion' has_outcome second succeeded
+for job in first second; do
+    set -- "$spool/outbox/"*-"$job"/project/.dirspool/tasks/default/attempts/0001/stdout.log
+    grep -Fxq "$job" "$1" || fail "missing output for $job"
+done
+
+kill -TERM "$worker"
+status=0
+wait "$worker" || status=$?
+worker=
+[ "$status" -eq 1 ] || fail "expected interruption exit status 1, got $status"
+grep -Fq 'context canceled' "$root/worker.log" || fail 'worker did not handle SIGTERM'
+"$bin" run "$spool" --until-empty || fail 'one-shot drain could not take the released lock'
+
+printf '%s\n' 'Dirspool continuous worker E2E passed'

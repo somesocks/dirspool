@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+cd "$(dryad garden path)"
+
+e2e_roots=$(dryad roots list --scope=none --include='dyd/roots/tests/dirspool-*')
+if [ -z "$e2e_roots" ]; then
+    printf '%s\n' 'No Dirspool end-to-end roots found' >&2
+    exit 1
+fi
+
+# Build the host binary and tests together so both variants stay in the sprout.
+printf '%s\n' \
+    './dyd/roots/components/dirspool~arch=host+os=host+output=build' \
+    './dyd/roots/components/dirspool~output=tests' \
+    "$e2e_roots" |
+    dryad roots build --scope=none --from-stdin --join-stdout --join-stderr
+
+dryad sprout run --scope=none --variant=output=tests ./dyd/sprouts/components/dirspool -- "$@"
+
+e2e_sprouts=$(printf '%s\n' "$e2e_roots" | dryad roots list --scope=none --from-stdin --to-sprouts)
+printf '%s\n' "$e2e_sprouts" |
+    dryad sprouts run --scope=none --from-stdin --parallel=1 --join-stdout --join-stderr

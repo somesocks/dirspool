@@ -1,0 +1,75 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Manual retry E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-manual-retry.XXXXXXXX")
+trap 'rm -rf "$root"' 0
+spool="$root/spool"
+project="$root/sweep"
+mkdir -p "$spool/inbox" "$project/inputs"
+cat > "$project/job.yaml" <<'YAML'
+# Retry copies this definition without rewriting it.
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+matrix: {dimensions: {SEED: [2, 1]}}
+YAML
+cat > "$project/run.sh" <<'SH'
+#!/bin/sh
+set -eu
+[ "$DIRSPOOL_ATTEMPT" -eq 1 ]
+[ ! -e checkpoint ]
+cat "$DIRSPOOL_PROJECT_DIR/input" > checkpoint
+printf 'fresh run for seed %s\n' "$SEED"
+if [ "$SEED" -eq 2 ]; then exit 7; fi
+SH
+printf '%s\n' 'project input' > "$project/inputs/data"
+ln -s inputs/data "$project/input"
+mv "$project" "$spool/inbox/sweep"
+
+drain() {
+    dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB
+}
+
+check_run() (
+    job=$1
+    for seed in 1 2; do
+        task="$job/.dirspool/tasks/SEED=$seed"
+        grep -Fxq 'project input' "$task/work/checkpoint" || fail "seed $seed did not read the project input"
+        set -- "$task/attempts/"*
+        [ "$#" -eq 1 ] && [ "${1##*/}" = 0001 ] || fail "expected one fresh attempt for seed $seed"
+        grep -Fxq "fresh run for seed $seed" "$1/stdout.log" || fail "seed $seed did not run from scratch"
+    done
+    outbox="$spool/outbox/${job##*/}"
+    grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$outbox/status.json" || fail 'missing failed outcome from seed 2'
+    grep -Eq '"succeeded"[[:space:]]*:[[:space:]]*1' "$outbox/status.json" || fail 'missing successful outcome from seed 1'
+)
+
+drain || fail 'first worker did not drain'
+set -- "$spool/processing/"*-sweep
+original=$1
+id=${original##*/}
+check_run "$original"
+cp "$spool/outbox/$id/status.json" "$root/original-status.json"
+cp "$original/.dirspool/tasks/SEED=2/attempts/0001/result.json" "$root/original-result.json"
+
+receipt=$(dirspool retry "$spool" "$id") || fail 'could not retry with the worker stopped'
+set -- "$spool/inbox/"*
+[ "$#" -eq 1 ] && [ -d "$1" ] || fail 'expected a new submission in inbox'
+retry=$1
+retry_name=${retry##*/}
+printf '%s\n' "$receipt" | grep -Fq "inbox/$retry_name" || fail 'receipt did not identify the new submission'
+[ ! -e "$retry/.dirspool" ] || fail 'retry copied worker state'
+cmp -s "$original/job.yaml" "$retry/job.yaml" || fail 'retry rewrote the job definition'
+[ -L "$retry/input" ] || fail 'retry did not preserve the input link'
+
+drain || fail 'second worker did not drain'
+set -- "$spool/processing/"*-"$retry_name"
+[ "$1" != "$original" ] || fail 'retry reused the original project path'
+check_run "$1"
+cmp -s "$root/original-status.json" "$spool/outbox/$id/status.json" || fail 'retry changed original outbox entry'
+cmp -s "$root/original-result.json" "$original/.dirspool/tasks/SEED=2/attempts/0001/result.json" || fail 'retry changed original result'
+
+printf '%s\n' 'Dirspool manual retry E2E passed'

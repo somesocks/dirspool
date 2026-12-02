@@ -1,0 +1,21 @@
+#!/bin/sh
+set -eu
+
+help=$(dirspool --help)
+case "$help" in
+    *'Usage: dirspool'*) ;;
+    *) printf 'missing usage in --help output: %s\n' "$help" >&2; exit 1 ;;
+esac
+
+status=0
+output=$(dirspool --unknown 2>&1) || status=$?
+if [ "$status" -ne 2 ]; then
+    printf 'expected exit status 2 for an invalid flag, got %s\n' "$status" >&2
+    exit 1
+fi
+case "$output" in
+    *'unexpected arguments'*) ;;
+    *) printf 'missing invalid flag diagnostic: %s\n' "$output" >&2; exit 1 ;;
+esac
+
+printf '%s\n' 'Dirspool CLI smoke test passed'

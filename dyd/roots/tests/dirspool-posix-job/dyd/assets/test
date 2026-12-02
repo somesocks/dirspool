@@ -1,0 +1,85 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'POSIX job smoke test: %s\n' "$*" >&2
+    exit 1
+}
+
+# Read the creation timestamp independently of the worker.
+job_timestamp() {
+    case "$(uname -s)" in
+        Linux)
+            born=$(stat -c '%W' "$1")
+            [ "$born" -gt 0 ] || fail 'birth time unavailable for the test project'
+            date -u -d "@$born" '+%Y.%m.%d-%H.%M.%S'
+            ;;
+        Darwin)
+            born=$(stat -f '%B' "$1")
+            [ "$born" -gt 0 ] || fail 'birth time unavailable for the test project'
+            date -u -r "$born" '+%Y.%m.%d-%H.%M.%S'
+            ;;
+        *) fail 'this test requires Linux or macOS' ;;
+    esac
+}
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-smoke.XXXXXXXX")
+trap 'rm -rf "$tmp"' 0
+spool=$(cd "$tmp" && pwd -P)/spool
+project="$spool/staging/example"
+mkdir -p "$project" "$spool/staging/unfinished" "$spool/inbox"
+
+cat > "$project/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+YAML
+cat > "$project/run.sh" <<'SH'
+#!/bin/sh
+set -eu
+[ "$(pwd -P)" = "$DIRSPOOL_WORK_DIR" ]
+[ "${DIRSPOOL_PROJECT_DIR##*/}" = "$DIRSPOOL_JOB_ID" ]
+[ "${DIRSPOOL_TASK_DIR##*/}" = "$DIRSPOOL_TASK_ID" ]
+[ "$DIRSPOOL_WORK_DIR" = "$DIRSPOOL_TASK_DIR/work" ]
+[ "$DIRSPOOL_ATTEMPT_DIR" = "$DIRSPOOL_TASK_DIR/attempts/0001" ]
+[ "$DIRSPOOL_ATTEMPT" = 1 ]
+printf '%s\n' 'stdout from example'
+printf '%s\n' 'stderr from example' >&2
+printf '%s\n' 'work from example' > output.txt
+SH
+
+# A distinct mtime makes it clear the ID must come from birth time.
+touch -t 200001010000 "$project"
+stamp=$(job_timestamp "$project")
+mv "$project" "$spool/inbox/example"
+bad="$spool/staging/reserved"
+mkdir -p "$bad/.dirspool"
+printf '%s\n' 'original metadata' > "$bad/.dirspool/status.json"
+mv "$bad" "$spool/inbox/reserved"
+
+dirspool run "$spool" --until-empty || fail 'worker did not exit successfully'
+
+id="$stamp-example"
+job="$spool/processing/$id"
+set -- "$spool/processing/"*
+[ "$#" -eq 1 ] && [ "$1" = "$job" ] && [ -d "$job" ] || fail "expected only the accepted project $job"
+[ -z "$(ls -A "$spool/inbox")" ] || fail 'drained submissions are still in inbox'
+completed="$spool/outbox/$id"
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"completed"' "$completed/status.json" || fail 'outbox entry is not completed'
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$completed/status.json" || fail 'outbox entry does not report success'
+[ "$(cd "$completed/project" && pwd -P)" = "$job" ] || fail 'outbox entry does not point to the stable project'
+[ ! -e "$job/.dirspool/status.json" ] || fail 'duplicate job status after completion'
+set -- "$spool/outbox/"*-reserved
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1/status.json" || fail 'reserved metadata was not rejected'
+grep -Fq 'remove it before resubmitting' "$1/status.json" || fail 'rejection lacks an actionable reason'
+grep -Fxq 'original metadata' "$1/project/.dirspool/status.json" || fail 'rejected project metadata was not preserved'
+[ -d "$spool/staging/unfinished" ] || fail 'unfinished project did not stay in staging'
+[ -s "$job/.dirspool/manifest.json" ] || fail 'resolved manifest is missing'
+
+set -- "$job/.dirspool/tasks/"*
+[ "$#" -eq 1 ] && [ -d "$1" ] || fail 'expected exactly one task'
+attempt="$1/attempts/0001"
+grep -Fxq 'stdout from example' "$attempt/stdout.log" || fail 'expected stdout in attempt log'
+grep -Fxq 'stderr from example' "$attempt/stderr.log" || fail 'expected stderr in attempt log'
+grep -Fxq 'work from example' "$1/work/output.txt" || fail 'expected output in task work directory'
+grep -Eq '"exit_code"[[:space:]]*:[[:space:]]*0([[:space:],}]|$)' "$attempt/result.json" || fail 'expected a persisted zero exit code'
+
+printf '%s\n' 'Dirspool POSIX job smoke test passed'

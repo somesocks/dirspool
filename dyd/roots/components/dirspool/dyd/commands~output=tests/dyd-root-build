@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+
+export CGO_ENABLED=0 GOWORK=off
+assets="$DYD_BUILD/dyd/assets"
+mkdir -p "$assets/tests" "$DYD_BUILD/dyd/commands"
+cp -R "$DYD_STEM/dyd/assets" "$assets/source"
+
+cd "$assets/source"
+module=$(go list -mod=readonly -m)
+go list -mod=readonly -f '{{if or .TestGoFiles .XTestGoFiles}}{{.ImportPath}}{{end}}' ./... > "$DYD_BUILD/packages"
+
+# Number the binaries so Go packages with the same basename do not collide.
+index=0
+: > "$assets/tests.manifest"
+while IFS= read -r package; do
+    [ -n "$package" ] || continue
+    index=$((index + 1))
+    go test -mod=readonly -trimpath -buildvcs=false -c -o "$assets/tests/$index" "$package"
+    relative_dir=.
+    if [ "$package" != "$module" ]; then
+        relative_dir=${package#"$module"/}
+    fi
+    printf '%s\t%s\n' "$index" "$relative_dir" >> "$assets/tests.manifest"
+done < "$DYD_BUILD/packages"
+rm "$DYD_BUILD/packages"
+
+cat > "$DYD_BUILD/dyd/commands/dyd-stem-run" <<'SH'
+#!/bin/sh
+set -eu
+
+assets="$DYD_STEM/dyd/assets"
+while IFS="$(printf '\t')" read -r binary directory; do
+    (
+        cd "$assets/source/$directory"
+        exec "$assets/tests/$binary" -test.v "$@"
+    )
+done < "$assets/tests.manifest"
+SH
+chmod +x "$DYD_BUILD/dyd/commands/dyd-stem-run"

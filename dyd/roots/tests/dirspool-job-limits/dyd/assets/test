@@ -1,0 +1,107 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Job limits E2E (%s): %s\n' "$field" "$*" >&2
+    exit 1
+}
+
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-job-limits.XXXXXXXX")
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$root"
+}
+trap cleanup 0
+
+wait_for_start() {
+    checks=0
+    until [ -f "$gates/$1.started" ]; do
+        kill -0 "$worker" 2>/dev/null || fail "worker exited before $1 started"
+        checks=$((checks + 1))
+        [ "$checks" -lt 200 ] || fail "timed out waiting for $1 to start"
+        sleep 0.05
+    done
+}
+
+run_case() {
+    field=$1
+    limit=$2
+    spool="$root/$field"
+    gates="$spool/gates"
+    export JOB_LIMITS_TEST_GATES="$gates"
+    matrix="$spool/staging/a-matrix"
+    later="$spool/staging/b-later"
+    invalid="$spool/staging/c-invalid"
+    mkdir -p "$matrix" "$later" "$invalid" "$spool/inbox" "$gates"
+
+    cat > "$matrix/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+resources: {cpu: 1, memory: 1MiB}
+matrix: {dimensions: {SEED: [3, 1, 2]}}
+YAML
+    printf 'limits: {%s: %s}\n' "$field" "$limit" >> "$matrix/job.yaml"
+    cat > "$matrix/run.sh" <<'SH'
+#!/bin/sh
+set -eu
+gates=$JOB_LIMITS_TEST_GATES
+# Under this cap, the preceding task must have cleaned up before this one starts.
+if [ "$SEED" -gt 1 ]; then
+    previous=$((SEED - 1))
+    [ -s "$DIRSPOOL_PROJECT_DIR/.dirspool/tasks/SEED=$previous/attempts/0001/result.json" ]
+fi
+touch "$gates/$SEED.started"
+until [ -f "$gates/$SEED.release" ]; do sleep 0.05; done
+SH
+    cat > "$later/job.yaml" <<'YAML'
+command: [sh, -c, 'touch "$JOB_LIMITS_TEST_GATES/later.started"; until [ -f "$JOB_LIMITS_TEST_GATES/later.release" ]; do sleep 0.05; done']
+resources: {cpu: 1, memory: 1MiB}
+YAML
+    cat > "$invalid/job.yaml" <<'YAML'
+command: [sh, -c, 'touch "$JOB_LIMITS_TEST_GATES/invalid.started"']
+resources: {cpu: 2, memory: 1MiB}
+limits: {cpu: 1}
+YAML
+    mv "$matrix" "$spool/inbox/a-matrix"
+    mv "$later" "$spool/inbox/b-later"
+    mv "$invalid" "$spool/inbox/c-invalid"
+    "$bin" run "$spool" --until-empty --max-tasks 3 --max-cpu 3 --max-memory 3MiB &
+    worker=$!
+
+    wait_for_start 1
+    wait_for_start later
+    set -- "$spool/processing/"*-a-matrix
+    tasks="$1/.dirspool/tasks"
+    for seed in 2 3; do
+        [ ! -e "$tasks/SEED=$seed/attempts/0001/intent.json" ] || fail "task $seed was admitted while the first task held the job budget"
+    done
+    touch "$gates/1.release"
+    wait_for_start 2
+    [ ! -e "$tasks/SEED=3/attempts/0001/intent.json" ] || fail 'third task was admitted while the second task held the job budget'
+    touch "$gates/2.release"
+    wait_for_start 3
+    touch "$gates/3.release" "$gates/later.release"
+    status=0
+    wait "$worker" || status=$?
+    worker=
+    [ "$status" -eq 0 ] || fail "worker exited with status $status"
+
+    for seed in 1 2 3; do
+        grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$tasks/SEED=$seed/attempts/0001/result.json" || fail "task $seed did not succeed"
+    done
+    set -- "$spool/outbox/"*-b-later
+    grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$1/status.json" || fail 'later job did not succeed'
+    set -- "$spool/outbox/"*-c-invalid
+    grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1/status.json" || fail 'impossible job was not rejected'
+    grep -Fq 'exceeds job limits.cpu' "$1/status.json" || fail 'missing per-job limit diagnostic'
+    [ ! -e "$gates/invalid.started" ] || fail 'impossible job executed'
+}
+
+run_case concurrency 1
+run_case cpu 1
+run_case memory 1MiB
+printf '%s\n' 'Dirspool job limits E2E passed'

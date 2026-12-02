@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+export GOROOT="$DYD_STEM/dyd/assets/go"
+export PATH="$GOROOT/bin:$PATH"
+export GOTOOLCHAIN=local
+exec "$GOROOT/bin/go" "$@"

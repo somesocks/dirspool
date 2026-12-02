@@ -1,0 +1,208 @@
+# dirspool — implementation specification
+
+## 1. Purpose and scope
+
+Dirspool is a filesystem-native, resource-aware local compute spooler. Users submit complete project directories; an independent worker queues and executes their tasks, including Cartesian parameter sweeps. It is a foreground CLI utility, not a distributed scheduler. Multiple machines may run independent instances and receive projects via SSH, SFTP or rsync.
+
+Target Linux and macOS. No database, broker, central coordinator, network listener, mandatory client, systemd dependency, container management, priority scheduling, or embedded expression language. Boot provisioning and disk encryption are outside this project's scope. Assume trusted submitters; resource enforcement is not a security sandbox.
+
+## 2. CLI and worker configuration
+
+`dirspool run SPOOL` creates the spool directories and runs the worker in the foreground. When idle, it waits for new submissions without releasing the spool lock. Job failures and rejected submissions are recorded as outcomes; they do not stop the worker. Shutdown and errors that make it unsafe to continue, such as unverified cleanup or publication failure, stop the worker with a nonzero exit status.
+
+With `--until-empty`, the worker exits successfully once no nonterminal work remains and all outcomes have been published. A delayed retry counts as outstanding work even if nothing is running. Exit status reports whether the worker drained the spool, not whether all jobs succeeded or all submissions were accepted.
+
+```sh
+dirspool run ./spool
+dirspool run ./spool --until-empty --max-tasks 8 --max-cpu 8 --max-memory 28GiB
+dirspool validate ./project
+dirspool status ./spool
+dirspool cancel ./spool JOB_ID
+dirspool retry ./spool JOB_ID
+```
+
+The backend is POSIX. Worker CPU and task-slot limits default to the logical CPUs available to the worker. The memory budget defaults to 80% of detected physical RAM, not a container quota. CLI flags override these worker limits; validate and report the effective limits at startup. Job defaults are one CPU and 1 GiB per task, no extra job-wide caps, no retries, zero retry delay, and unlimited runtime.
+
+`dirspool validate PROJECT` checks a project directory before submission using the same project and `job.yaml` rules as intake, including job resource caps. On success it reports the resolved task count, including matrix filters. It does not modify the project, execute its command, or check a specific worker’s capacity or spool collisions.
+
+`dirspool status SPOOL` is a read-only view of the existing spool. It reports pending submissions, unfinished jobs and their task counts, and completed outbox outcomes. Show recorded reasons for waiting, retry deadlines, blocked cleanup, and rejections when available. It works with or without a running worker, does not acquire the worker lock, and does not create, repair, or publish records. The view is not an atomic snapshot of all jobs.
+
+Worker YAML configuration is deferred.
+
+## 3. Filesystem submission and identity
+
+```text
+spool/
+  inbox/                  # complete submissions awaiting intake
+  processing/<id>/        # stable project path for accepted jobs
+  outbox/<id>/            # committed completion
+    status.json           # outcome, task counts or rejection reason
+    project               # relative link, or the original rejected directory
+```
+
+Prepare a project outside `inbox/`, finish all writes, then atomically rename it into `inbox/` on the same filesystem. A user-managed `staging/` directory is optional, not part of the spool protocol. No READY marker. Do not copy directly into `inbox/` or overwrite an existing submission.
+
+The worker considers submissions present at startup and those arriving while it is active. Use the project directory's birth time, not its modification time or metadata change time. If birth time is unavailable, report the error and leave the submission intact. Birth time reflects directory creation, not necessarily upload completion.
+
+The ID is `YYYY.MM.DD-HH.MM.SS-<original-name>`, using birth time in UTC truncated to seconds. For example: `2026.01.20-12.24.59-simulation`. An ID collision in `processing/` or `outbox/` is diagnosed without overwriting, merging, or consuming the submission in `inbox/`. Admit accepted projects in lexicographic ID order; same-second jobs sort by name. No counters or priorities.
+
+Validate before moving an accepted project to `processing/<id>/` by no-replace rename. Resolve and persist the immutable manifest before launching any task. Finish interrupted registration on restart. The accepted project never moves again: retries and completion preserve its path. Users must not edit shared inputs while a job is active.
+
+An invalid submission never runs. Publish `outbox/<id>/` with outcome `rejected`, a readable reason in `status.json`, and the untouched original submission as `project/`. Report the reason and saved location to the user. Reject any submission containing a preexisting `.dirspool` entry; do not read or replace that entry. A committed rejection no longer occupies `inbox/` and does not create a project in `processing/`.
+
+## 4. Job definition
+
+Every project contains `job.yaml`. Only `command` is required. Example:
+
+```yaml
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+resources:
+  cpu: 2
+  memory: 4GiB
+limits:
+  concurrency: 4
+  cpu: 6
+  memory: 16GiB
+retries: 2
+retry_delay: 30s
+timeout: 12h
+env:
+  OMP_NUM_THREADS: "2"
+matrix:
+  dimensions:
+    TEMPERATURE: [100, 200, 300, 400]
+    PRESSURE: [1, 2, 3]
+    SOLVER: [explicit, implicit]
+  include:
+    - {TEMPERATURE: [100, 200]}
+    - {SOLVER: implicit}
+  exclude:
+    - {TEMPERATURE: 400, PRESSURE: 3}
+```
+
+`resources` applies to each task; `limits` applies to all concurrent tasks of this job. Omitted resources use the task defaults; omitted job limits impose no additional cap. CPU and concurrency are positive whole numbers; CPU is a reservation, not core affinity. Memory is a positive integer in bytes, optionally suffixed with `B`, `KiB`, `MiB`, `GiB`, or `TiB`. Reject invalid commands, invalid environment names or non-string environment values, negative retry counts or durations, unknown or duplicate keys, and requests that cannot fit at intake. Resolve defaults before execution.
+
+Commands are argv arrays, executed without an implicit shell. The task starts in its work directory. Project-relative script arguments are not automatically rewritten; use an explicit shell entry point as above or use absolute paths obtained from the environment.
+
+## 5. Matrices
+
+No matrix means one task. Otherwise generate the Cartesian product of explicit dimension values, then filter:
+
+- A selector is a mapping of dimension names to a scalar or list of acceptable values.
+- Within a selector, dimensions are ANDed; values within a dimension are ORed; omitted dimensions are wildcards.
+- Inclusion selectors are ORed. Absent or empty inclusions select the entire product.
+- Exclusion selectors are ORed and always win. Rules never add values or combinations.
+- Reject unknown dimensions or values; deduplicate combinations. Reject a matrix selecting zero tasks with a clear diagnostic.
+
+Example above yields 17 tasks (24 candidates, 18 included, 1 excluded). All tasks share the same command, resource requirements and retry policy. Conditional overrides, numerical generators, dynamic matrices, and templating are out of scope.
+
+Dimension names must be valid environment variable names. Pass variant values directly as environment variables. Reject collisions with explicit `env` keys or reserved `DIRSPOOL_*` names. Selectors match values of the same YAML type. Strings pass through unchanged; booleans are lowercase, integers are decimal, finite floats use a shortest round-trip representation (zero is `0`), null becomes `null`, and timestamps are rendered in UTC RFC 3339. Reject ambiguous string representations within a dimension.
+
+The single-task ID is `default`. Matrix IDs join `NAME=value` pairs in sorted dimension-name order with `+`. Lowercase ASCII letters, digits, `.`, `_`, and `-` in values stay literal; other UTF-8 bytes use uppercase `%HH` escapes. IDs over 255 bytes become `sha256-` followed by the lowercase hex digest of the complete encoded ID. Limit matrices to 32 dimensions, 4,096 candidates before filtering, 256 selectors per list, and 4 MiB of resolved variant keys and values.
+
+## 6. Execution filesystem contract
+
+```text
+processing/2026.01.20-12.24.59-simulation/
+  job.yaml
+  run.sh
+  input/
+  .dirspool/
+    manifest.json
+    status.json           # pending or in_progress; absent after completion
+    tasks/
+      SEED=42/
+        status.json
+        work/
+        attempts/
+          0001/
+            intent.json
+            stdout.log
+            stderr.log
+            result.json
+```
+
+Project files are shared; do not copy them per task. Each task has a persistent independent working directory, initially empty. All attempts reuse it; never automatically clean it, including on failure, cancellation or success. The application decides how to resume or overwrite its own outputs. Each attempt has separate logs and metadata. No dedicated checkpoint abstraction.
+
+Run natively with ordinary host permissions, as an unprivileged account. No mandatory sandbox; the job may establish its own environment. Shared inputs are read-only by convention, not enforced by dirspool. Inherit worker environment, overlay job environment and variant variables, and inject reserved metadata:
+
+- `DIRSPOOL_JOB_ID`, `DIRSPOOL_TASK_ID`, `DIRSPOOL_VARIANT`, `DIRSPOOL_ATTEMPT` (1-based)
+- `DIRSPOOL_PROJECT_DIR`, `DIRSPOOL_TASK_DIR`, `DIRSPOOL_WORK_DIR`, `DIRSPOOL_ATTEMPT_DIR` (absolute paths)
+
+Current directory is `DIRSPOOL_WORK_DIR`. Capture stdout/stderr directly into attempt logs. Never run two attempts of the same task simultaneously.
+
+## 7. Scheduling and reservations
+
+Use nonpreemptive FIFO first-fit, ordered by project ID. For each job in order, launch eligible tasks in lexicographic task-ID order until none fit; then consider later jobs. Reconsider from the oldest job whenever capacity changes. This is not predictive HPC backfilling: later tasks may delay earlier tasks that need more resources. No round-robin or priorities.
+
+Reserve each running task's declared CPU, memory, and one slot before launch. Admission must satisfy the worker-wide limits and any job CPU, memory, and concurrency limits together. Account for declared reservations, not measured usage. Do not overcommit. Keep reservations through confirmed cleanup and durable result persistence, including on launch failure. Delayed retries hold no reservations. If a previously accepted task does not fit the current worker limits, leave it queued with a diagnostic rather than rejecting it. A one-shot drain exits nonzero if such work remains; a continuous worker stays available for other jobs.
+
+Only one worker may schedule a spool at a time. A second worker must fail without processing submissions. A worker exit or crash must not leave the spool permanently locked.
+
+## 8. Execution backends
+
+POSIX is the supported backend. Backend selection, if added, is worker-level; an unavailable backend must be reported rather than silently replaced.
+
+### POSIX (Linux/macOS)
+
+Launch the entry point in a dedicated process group. The direct entry point defines the attempt lifetime and must wait for children whose work counts toward it. Capture the entry point's status and clean up remaining group members before committing a result. On timeout, job cancellation, or worker shutdown, send `SIGTERM` to the group and give the entry point a bounded grace period to exit. Terminate any remaining group members and verify cleanup before releasing reservations. CPU and memory reservations are accounting only. Descendants can leave the group, and cleanup cannot reliably be established after a worker crash. Assume cooperative workloads.
+
+### cgroup v2 (Linux, deferred)
+
+A future Linux backend may enforce CPU and memory limits from the start of execution. CPU usage above quota is throttled; exceeding a memory limit can result in an OOM failure. The backend must report missing support, verify cleanup before releasing reservations, and not claim security isolation.
+
+## 9. Lifecycle, retries and control
+
+The job lifecycle has three states:
+
+| State | Meaning |
+| --- | --- |
+| `pending` | No attempt intent has been saved and there is no completed outcome. A project can be pending in `processing/` while waiting for capacity. |
+| `in_progress` | An attempt intent has been saved, but the outcome is not yet published. This includes periods with no running attempts, such as a retry delay or blocked cleanup. |
+| `completed` | The outcome has been committed in `outbox/`. A rejection goes directly from pending to completed without an attempt. |
+
+Task states are `queued`, `running`, `retry-wait`, `blocked`, `succeeded`, `failed`, and `cancelled`. An unfinished job's `processing/<id>/.dirspool/status.json` contains its lifecycle state and counts by task state. One failed task does not stop other matrix tasks. An accepted job is ready to publish when every task is terminal. Its outcome is `succeeded` if all tasks succeeded, `cancelled` if any task was cancelled, and `failed` otherwise. The outbox records `job_id`, `state: completed`, `outcome`, task counts when applicable, and a message when relevant. Do not write a separate completed job status in `processing/`.
+
+Attempts are historical records. `timeout` is a nonnegative wall-clock duration per attempt, starting when the command launches; time spent queued, preparing, or waiting to retry does not count. Omission or `0` means unlimited. Write durations with units, for example `250ms`, `30s`, or `12h`. After confirmed cleanup, record `reason: timeout` on expiry, even if a signal handler exits zero. Worker shutdown records `interrupted` instead.
+
+`retries: N` permits N additional attempts per task. Unsuccessful attempts with confirmed cleanup, including timeouts and clean interruptions, consume the same budget. `retry_delay` is a fixed nonnegative duration, with no backoff. Persist the earliest next start as `retry_at` in the failed attempt result when another try is allowed. Honor that deadline across restarts without resetting the delay. Eligible retries compete in the original job and task order, reuse the work directory, and get their own numbered attempt directory.
+
+SIGINT and SIGTERM stop admission and interrupt running attempts. The worker confirms cleanup, saves results, and exits nonzero; pending tasks remain queued. Unverifiable cleanup blocks a task rather than making it eligible to retry.
+
+`dirspool cancel SPOOL JOB_ID` saves a durable request in `processing/<id>/.dirspool/cancel.json` without requiring a running worker. The receipt acknowledges the saved request, not stopped processes. Repeated requests are harmless; an already-published outcome is unchanged.
+
+When the worker observes the request, queued tasks and delayed retries become `cancelled` without a new attempt. A running attempt stopped by the request records `reason: cancelled` after confirmed cleanup; it is not retried. Finished attempts keep their own outcomes. If no remaining work is cancelled, the job keeps its normal outcome. A blocked task prevents outbox publication even when other tasks were cancelled. Jobs not yet in `processing/` cannot be cancelled by this command.
+
+`dirspool retry SPOOL JOB_ID` accepts a completed job from `outbox/`, regardless of whether it succeeded, failed, or was cancelled. A rejection has no runnable project and is not eligible. Copy the linked project's current files, including `job.yaml` unchanged, but omit the project-root `.dirspool/`. Submit the complete copy to `inbox/` by atomic rename under a new name. The original project and its outbox entry are unchanged.
+
+Manual retry requires no running worker. The new submission goes through normal intake, gets a new job ID, and runs the entire job with fresh work directories and its own retry budget. There is no task selection or checkpoint resume. Hold, pause, dependencies, and preparation/finalization hooks are out of scope for now.
+
+## 10. Persistence and recovery
+
+The resolved manifest and attempt history are durable records. Task status and unfinished job status are projections. Metadata updates must not expose partially written records. Atomic visibility alone is not a power-loss guarantee.
+
+Persist `intent.json` with the unique execution identity before launch. Write `result.json` only after cleanup, with the variant, attempt number, timestamps, exit code or signal, termination reason, and available CPU time and peak memory. Omit unsupported metrics. An intent without a result does not prove that the workload stopped. POSIX marks the task `blocked`, exits nonzero, and neither relaunches the task nor signals a potentially reused PID. A future cgroup backend may reconcile an interrupted attempt only after establishing workload identity and confirming cleanup. No exactly-once guarantee for arbitrary scripts.
+
+The no-replace atomic rename into `outbox/<id>/` is the completion commit. An entry must be complete when it becomes visible. For accepted jobs the `project` link points to `../../processing/<id>`; for rejections `project/` contains the original submission.
+
+If interrupted before publication, finish the outstanding commit on restart without rerunning recorded attempts. A rejected project already removed from `inbox/` must still be recoverable and published with its reason. Leave committed outbox entries alone; there is no second completion flag. The worker does not delete user data automatically.
+
+## 11. Acceptance tests
+
+- Minimal job runs from a fresh spool with defaults; no service installation required.
+- Preflight is read-only and agrees with intake on project validity and resolved task count. A worker can still reject a valid project that exceeds its effective limits.
+- A continuous worker started on an empty spool handles successive submissions after going idle, holds the lock while waiting, and honors shutdown. `--until-empty` exits when the spool is drained.
+- Status reports inbox submissions, unfinished work, and committed outcomes without changing the spool or interfering with a running worker. A finished attempt without an outbox entry is not reported as a completed job.
+- Partially uploaded staging projects never execute; atomic submission works while scheduler is stopped.
+- Birth-time IDs, same-second name ordering, no-overwrite collisions, and stable accepted project paths across retries and after completion.
+- `pending` and `in_progress` never appear in the outbox. Success and terminal failure publish complete entries with relative project links; rejected submissions leave the inbox and retain their original files and a readable reason.
+- A restart after a durable result or interrupted rejection transfer finishes publication without rerunning the attempt or rewriting committed outbox entries. A publication error prevents a successful drain.
+- Matrix Cartesian product, selector AND/OR semantics, exclusions winning, no inclusions, invalid selectors, zero-result rejection, deterministic IDs and environment injection.
+- Multiple tasks share inputs but write independent work directories; automatic retry preserves work files and separates logs.
+- Manual retry copies a completed job back to the inbox without worker state, reruns the full matrix, and leaves original results intact. An unpublished job, a rejection, or a failed copy cannot produce a submission.
+- FIFO first-fit accounts for task requests without exceeding worker or job budgets. Impossible requests are reported; there is no priority behavior.
+- Success, failure, timeout, and interruption follow the retry policy; no overlapping attempts. Queue time does not consume timeout; delayed retries survive restart and keep the worker draining.
+- Cancellation works while a job is running or while the worker is stopped. Cancelled tasks do not launch or retry, finished results are preserved, and other jobs can still drain.
+- Direct child exit cleans up remaining workload; reservation release occurs only after cleanup.
+- POSIX targets Linux and macOS. Duplicate workers are rejected, and abrupt worker termination with unverifiable cleanup blocks the affected task rather than signalling an unverified process or rerunning the attempt.
+- SIGINT/SIGTERM cleanly stop scheduling and terminate workloads; queued work resumes on restart.

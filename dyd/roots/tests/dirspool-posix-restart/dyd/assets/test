@@ -1,0 +1,72 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'POSIX restart test: %s\n' "$*" >&2
+    exit 1
+}
+
+# Use the binary itself so the background PID is the worker, not a wrapper.
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+spool=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-restart.XXXXXXXX")
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$spool"
+}
+trap cleanup 0
+
+# The first project is created first and sorts first on a timestamp tie.
+mkdir -p "$spool/staging/a-interrupt" "$spool/inbox"
+cat > "$spool/staging/a-interrupt/job.yaml" <<'YAML'
+command: [sh, -c, 'touch ready; exec sleep 30']
+YAML
+mkdir "$spool/staging/z-queued"
+printf '%s\n' 'command: [echo, resumed]' > "$spool/staging/z-queued/job.yaml"
+mv "$spool/staging/a-interrupt" "$spool/inbox/a-interrupt"
+mv "$spool/staging/z-queued" "$spool/inbox/z-queued"
+
+"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 2 --max-memory 2GiB &
+worker=$!
+checks=0
+while :; do
+    set -- "$spool/processing/"*-a-interrupt
+    interrupted=$1
+    [ -f "$interrupted/.dirspool/tasks/default/work/ready" ] && break
+    kill -0 "$worker" 2>/dev/null || fail 'worker exited before the first job started'
+    checks=$((checks + 1))
+    [ "$checks" -lt 100 ] || fail 'first job did not start in time'
+    sleep 0.05
+done
+
+set -- "$spool/processing/"*-z-queued
+queued=$1
+[ -d "$queued" ] || fail 'second job was not registered'
+queued_attempt="$queued/.dirspool/tasks/default/attempts/0001"
+[ ! -e "$queued_attempt/intent.json" ] || fail 'second job started before SIGTERM'
+
+kill -TERM "$worker"
+status=0
+wait "$worker" || status=$?
+worker=
+[ "$status" -eq 1 ] || fail "expected worker exit status 1 after SIGTERM, got $status"
+[ ! -e "$queued_attempt/intent.json" ] || fail 'worker admitted another job during shutdown'
+
+interrupted_task="$interrupted/.dirspool/tasks/default"
+result="$interrupted_task/attempts/0001/result.json"
+grep -Eq '"reason"[[:space:]]*:[[:space:]]*"interrupted"' "$result" || fail 'interruption was not recorded'
+cp "$result" "$spool/interrupted-result.json"
+interrupted_done="$spool/outbox/${interrupted##*/}/status.json"
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$interrupted_done" || fail 'interruption without retries was not published'
+cp "$interrupted_done" "$spool/interrupted-completion.json"
+
+"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 2 --max-memory 2GiB || fail 'restarted worker failed to drain the spool'
+cmp -s "$result" "$spool/interrupted-result.json" || fail 'restart rewrote the interrupted result'
+cmp -s "$interrupted_done" "$spool/interrupted-completion.json" || fail 'restart rewrote the completion'
+grep -Fxq 'resumed' "$queued_attempt/stdout.log" || fail 'queued job did not run after restart'
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$queued_attempt/result.json" || fail 'queued job did not succeed'
+
+printf '%s\n' 'Dirspool POSIX restart test passed'

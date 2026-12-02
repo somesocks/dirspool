@@ -1,0 +1,70 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Timeouts E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+spool=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-timeouts.XXXXXXXX")
+trap 'rm -rf "$spool"' 0
+hangs="$spool/staging/a-hangs"
+quick="$spool/staging/b-quick"
+mkdir -p "$hangs" "$quick" "$spool/inbox"
+cat > "$hangs/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+timeout: 1s
+retries: 1
+YAML
+cat > "$hangs/run.sh" <<'SH'
+#!/bin/sh
+set -eu
+case "$DIRSPOOL_ATTEMPT" in
+    1)
+        trap '' TERM
+        printf '%s\n' saved > checkpoint
+        sleep 10 &
+        echo $! > child.pid
+        printf '%s\n' 'started the hanging attempt'
+        wait
+        ;;
+    2)
+        [ "$(cat checkpoint)" = saved ]
+        if kill -0 "$(cat child.pid)" 2>/dev/null; then
+            printf '%s\n' 'previous descendant is still present' >&2
+            exit 21
+        fi
+        printf '%s\n' 'resumed from checkpoint after cleanup'
+        ;;
+    *) exit 99 ;;
+esac
+SH
+# This job waits behind the first one for longer than its own timeout.
+cat > "$quick/job.yaml" <<'YAML'
+command: [echo, ran-after-queueing]
+timeout: 750ms
+YAML
+mv "$hangs" "$spool/inbox/a-hangs"
+mv "$quick" "$spool/inbox/b-quick"
+dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain'
+
+set -- "$spool/processing/"*-a-hangs
+meta="$1/.dirspool"
+grep -Eq '"timeout_ns"[[:space:]]*:[[:space:]]*1000000000([[:space:],}]|$)' "$meta/manifest.json" || fail 'timeout was not resolved into the manifest'
+attempts="$meta/tasks/default/attempts"
+set -- "$attempts/"*
+[ "$#" -eq 2 ] || fail 'expected exactly two attempts'
+first="$attempts/0001"
+second="$attempts/0002"
+grep -Fxq 'started the hanging attempt' "$first/stdout.log" || fail 'first attempt did not start'
+grep -Eq '"reason"[[:space:]]*:[[:space:]]*"timeout"' "$first/result.json" || fail 'expiration was not recorded as timeout'
+grep -Eq '"signal"[[:space:]]*:[[:space:]]*"killed"' "$first/result.json" || fail 'TERM-resistant command was not killed'
+grep -Fxq 'resumed from checkpoint after cleanup' "$second/stdout.log" || fail 'retry did not resume after group cleanup'
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$second/result.json" || fail 'retry did not succeed'
+
+set -- "$spool/processing/"*-b-quick
+quick_attempt="$1/.dirspool/tasks/default/attempts/0001"
+grep -Fxq 'ran-after-queueing' "$quick_attempt/stdout.log" || fail 'queued task did not get its own runtime allowance'
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$quick_attempt/result.json" || fail 'queued task did not succeed'
+
+printf '%s\n' 'Dirspool timeouts E2E passed'

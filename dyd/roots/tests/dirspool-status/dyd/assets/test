@@ -1,0 +1,74 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Status E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-status.XXXXXXXX")
+spool="$root/spool"
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$root"
+}
+trap cleanup 0
+
+submit() {
+    mkdir "$root/$1"
+    printf '%s\n' "$2" > "$root/$1/job.yaml"
+    mv "$root/$1" "$spool/inbox/$1"
+}
+
+wait_for() {
+    description=$1
+    shift
+    checks=0
+    until "$@"; do
+        kill -0 "$worker" 2>/dev/null || fail "worker exited while waiting for $description"
+        checks=$((checks + 1))
+        [ "$checks" -lt 100 ] || fail "timed out waiting for $description"
+        sleep 0.05
+    done
+}
+
+mkdir -p "$spool/inbox"
+submit a-done 'command: [echo, first]'
+submit b-invalid 'command: []'
+"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'initial drain failed'
+submit c-hold "command: [sh, -c, 'touch ready; until [ -e release ]; do sleep 0.05; done']"
+submit d-queued 'command: [echo, after]'
+summary=$("$bin" status "$spool") || fail 'status failed while worker was stopped'
+printf '%s\n' "$summary" | grep -Fxq 'Pending (2)' || fail 'status did not find both inbox submissions'
+printf '%s\n' "$summary" | grep -Fq '"inbox/c-hold": awaiting intake' || fail 'status did not identify the inbox path'
+
+"$bin" run "$spool" --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
+worker=$!
+hold_ready() {
+    set -- "$spool/processing/"*-c-hold/.dirspool/tasks/default/work
+    [ "$#" -eq 1 ] && [ -f "$1/ready" ]
+}
+wait_for 'running task' hold_ready
+summary=$("$bin" status "$spool") || fail 'status failed while worker held the lock'
+printf '%s\n' "$summary" | grep -Fxq 'Pending (1)' || fail 'wrong pending count'
+printf '%s\n' "$summary" | grep -Fxq 'In progress (1)' || fail 'wrong in-progress count'
+printf '%s\n' "$summary" | grep -Fxq 'Completed (2)' || fail 'wrong completed count or duplicate processing entry'
+printf '%s\n' "$summary" | grep -Eq '"processing/.*-c-hold": 1 running$' || fail 'missing running task'
+printf '%s\n' "$summary" | grep -Eq '"processing/.*-d-queued": 1 queued; awaiting admission$' || fail 'missing queued task'
+printf '%s\n' "$summary" | grep -Eq '"outbox/.*-a-done": succeeded;' || fail 'missing success'
+printf '%s\n' "$summary" | grep -Eq '"outbox/.*-b-invalid": rejected; .*command' || fail 'missing rejection reason'
+
+set -- "$spool/processing/"*-c-hold/.dirspool/tasks/default/work
+touch "$1/release"
+all_completed() {
+    summary=$("$bin" status "$spool") && printf '%s\n' "$summary" | grep -Fxq 'Completed (4)'
+}
+wait_for 'all completions' all_completed
+printf '%s\n' "$summary" | grep -Fxq 'In progress (0)' || fail 'status retained a completed job in progress'
+
+printf '%s\n' 'Dirspool status E2E passed'

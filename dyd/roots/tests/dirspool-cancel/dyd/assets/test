@@ -1,0 +1,94 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Cancellation E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-cancel.XXXXXXXX")
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$root"
+}
+trap cleanup 0
+
+spool="$root/spool"
+matrix="$root/a-matrix"
+other="$root/b-other"
+mkdir -p "$matrix" "$other" "$spool/inbox"
+cat > "$matrix/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+matrix: {dimensions: {X: [3, 2, 1]}}
+retries: 1
+YAML
+cat > "$matrix/run.sh" <<'SH'
+#!/bin/sh
+set -eu
+case "$X:$DIRSPOOL_ATTEMPT" in
+    1:1) echo 'finished before cancellation' ;;
+    2:1)
+        trap '' TERM
+        sleep 20 &
+        echo $! > child.pid
+        touch ready
+        wait
+        ;;
+    *) exit 99 ;;
+esac
+SH
+cat > "$other/job.yaml" <<'YAML'
+command: [sh, -c, 'set -e; set -- "$DIRSPOOL_PROJECT_DIR"/../*-a-matrix/.dirspool/tasks/X=2; test -s "$1/attempts/0001/result.json"; if kill -0 "$(cat "$1/work/child.pid")" 2>/dev/null; then exit 23; fi; echo ran-after-cleanup']
+YAML
+mv "$matrix" "$spool/inbox/a-matrix"
+mv "$other" "$spool/inbox/b-other"
+"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
+worker=$!
+checks=0
+while :; do
+    set -- "$spool/processing/"*-a-matrix
+    id=${1##*/}
+    tasks="$1/.dirspool/tasks"
+    [ -f "$tasks/X=2/work/ready" ] && break
+    kill -0 "$worker" 2>/dev/null || fail 'worker exited before the matrix reached its second task'
+    checks=$((checks + 1))
+    [ "$checks" -lt 100 ] || fail 'second matrix task did not start'
+    sleep 0.05
+done
+
+first_result="$tasks/X=1/attempts/0001/result.json"
+cp "$first_result" "$root/first-result.json"
+[ ! -e "$tasks/X=3/attempts" ] || fail 'third task was already admitted'
+receipt=$("$bin" cancel "$spool" "$id") || fail 'could not cancel while worker held the lock'
+printf '%s\n' "$receipt" | grep -Fq 'Cancellation request saved' || fail 'missing request receipt'
+
+status=0
+wait "$worker" || status=$?
+worker=
+[ "$status" -eq 0 ] || fail "worker did not drain; exited with status $status"
+completion="$spool/outbox/$id/status.json"
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"completed"' "$completion" || fail 'job not completed'
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"cancelled"' "$completion" || fail 'job outcome not cancelled'
+grep -Eq '"cancelled"[[:space:]]*:[[:space:]]*2' "$completion" || fail 'expected two cancelled tasks'
+grep -Eq '"succeeded"[[:space:]]*:[[:space:]]*1' "$completion" || fail 'expected one succeeded task'
+cmp -s "$first_result" "$root/first-result.json" || fail 'cancellation rewrote the finished task'
+second_result="$tasks/X=2/attempts/0001/result.json"
+grep -Eq '"reason"[[:space:]]*:[[:space:]]*"cancelled"' "$second_result" || fail 'running attempt was not recorded as cancelled'
+[ ! -e "$tasks/X=2/attempts/0002" ] || fail 'cancelled attempt retried'
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"cancelled"' "$tasks/X=3/status.json" || fail 'queued task was not cancelled'
+[ ! -e "$tasks/X=3/attempts" ] || fail 'queued task was launched'
+set -- "$spool/processing/"*-b-other
+grep -Fxq 'ran-after-cleanup' "$1/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'unrelated job did not run after cleanup'
+
+cp "$completion" "$root/committed.json"
+receipt=$("$bin" cancel "$spool" "$id") || fail 'repeated cancellation failed'
+printf '%s\n' "$receipt" | grep -Fq 'already completed' || fail 'repeated request did not report completed job'
+"$bin" run "$spool" --until-empty || fail 'restarting with a cancelled completion failed'
+cmp -s "$completion" "$root/committed.json" || fail 'cancel or restart changed a committed outcome'
+
+printf '%s\n' 'Dirspool cancellation E2E passed'

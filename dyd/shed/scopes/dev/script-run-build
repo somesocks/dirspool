@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+cd "$(dryad garden path)"
+exec dryad root build --scope=none --join-stdout --join-stderr \
+    --variant=arch=host+os=host+output=build ./dyd/roots/components/dirspool "$@"

@@ -1,0 +1,85 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Matrix E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+spool=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-matrix.XXXXXXXX")
+trap 'rm -rf "$spool"' 0
+project="$spool/staging/sweep"
+mkdir -p "$project" "$spool/inbox"
+cat > "$project/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+env: {GREETING: hello}
+matrix:
+  dimensions:
+    SEED: [2, 1]
+    MODE: [slow, fast]
+  exclude: [{MODE: slow, SEED: 2}]
+YAML
+cat > "$project/run.sh" <<'SH'
+#!/bin/sh
+set -eu
+[ "$DIRSPOOL_TASK_ID" = "MODE=$MODE+SEED=$SEED" ]
+[ "$(pwd -P)" = "$DIRSPOOL_WORK_DIR" ]
+[ "$DIRSPOOL_VARIANT" = "$(printf '{"MODE":"%s","SEED":"%s"}' "$MODE" "$SEED")" ]
+printf '%s %s %s:%s\n' "$GREETING" "$(cat "$DIRSPOOL_PROJECT_DIR/shared.txt")" "$MODE" "$SEED" >> output.txt
+printf '%s\n' "$DIRSPOOL_VARIANT"
+printf '%s\n' "$DIRSPOOL_TASK_ID" >&2
+# This task sorts first. The other two must still run after its failure.
+if [ "$MODE:$SEED" = fast:1 ]; then
+    exit 7
+fi
+SH
+printf '%s\n' shared > "$project/shared.txt"
+mv "$project" "$spool/inbox/sweep"
+
+# Job and matrix variables must override the worker environment.
+export GREETING=wrong MODE=wrong SEED=wrong
+dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain matrix'
+set -- "$spool/processing/"*-sweep
+job=$1
+meta="$job/.dirspool"
+[ -s "$meta/manifest.json" ] || fail 'matrix manifest is missing'
+cp "$meta/manifest.json" "$spool/resolved.json"
+completion="$spool/outbox/${job##*/}/status.json"
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$completion" || fail 'job outcome is not failed'
+grep -Fq '1 of 3 tasks failed' "$completion" || fail 'job does not report completion with one failed task'
+cp "$completion" "$spool/completion.json"
+
+check_variants() {
+    set -- "$meta/tasks/"*
+    [ "$#" -eq 3 ] || fail "expected 3 task directories, found $#"
+    [ ! -e "$meta/tasks/MODE=slow+SEED=2" ] || fail 'excluded task exists'
+    for variant in fast:1 fast:2 slow:1; do
+        mode=${variant%:*}
+        seed=${variant#*:}
+        id="MODE=$mode+SEED=$seed"
+        task="$meta/tasks/$id"
+        attempt="$task/attempts/0001"
+        output="$task/work/output.txt"
+        [ "$(cat "$output")" = "hello shared $variant" ] || fail "unexpected work output for $id"
+        grep -Fxq "$(printf '{"MODE":"%s","SEED":"%s"}' "$mode" "$seed")" "$attempt/stdout.log" || fail "incorrect variant environment for $id"
+        grep -Fxq "$id" "$attempt/stderr.log" || fail "incorrect task ID for $id"
+        expected_state=succeeded
+        expected_exit=0
+        if [ "$variant" = fast:1 ]; then
+            expected_state=failed
+            expected_exit=7
+        fi
+        grep -Eq "\"state\"[[:space:]]*:[[:space:]]*\"$expected_state\"" "$task/status.json" || fail "incorrect task state for $id"
+        grep -Eq "\"exit_code\"[[:space:]]*:[[:space:]]*$expected_exit([[:space:],}]|$)" "$attempt/result.json" || fail "incorrect result for $id"
+    done
+}
+check_variants
+
+# A committed outbox entry leaves its project and attempt history alone.
+printf '%s\n' 'invalid: cannot use this definition' > "$job/job.yaml"
+dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker did not skip the completed matrix'
+cmp -s "$meta/manifest.json" "$spool/resolved.json" || fail 'restart rewrote the manifest'
+cmp -s "$completion" "$spool/completion.json" || fail 'restart rewrote the completion'
+check_variants
+
+printf '%s\n' 'Dirspool matrix E2E passed'

@@ -1,0 +1,122 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Retries E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-retries.XXXXXXXX")
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$root"
+}
+trap cleanup 0
+
+submit_checkpoint_job() {
+    spool=$1
+    delay=$2
+    project="$spool/staging/a-checkpoint"
+    mkdir -p "$project" "$spool/inbox"
+    cat > "$project/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+retries: 1
+YAML
+    printf 'retry_delay: %ss\n' "$delay" >> "$project/job.yaml"
+    printf '%s\n' "$delay" > "$project/delay"
+    cat > "$project/run.sh" <<'SH'
+#!/bin/sh
+set -eu
+case "$DIRSPOOL_ATTEMPT" in
+    1)
+        [ ! -e checkpoint ]
+        printf '%s\n' saved > checkpoint
+        date +%s > first_epoch
+        printf '%s\n' 'first stdout'
+        printf '%s\n' 'first stderr' >&2
+        exit 7
+        ;;
+    2)
+        [ "$(cat checkpoint)" = saved ]
+        elapsed=$(($(date +%s) - $(cat first_epoch)))
+        [ "$elapsed" -ge "$(cat "$DIRSPOOL_PROJECT_DIR/delay")" ]
+        printf '%s\n' 'resumed from checkpoint'
+        printf '%s\n' 'second stderr' >&2
+        ;;
+    *) exit 99 ;;
+esac
+SH
+    mv "$project" "$spool/inbox/a-checkpoint"
+}
+
+check_checkpoint_job() {
+    set -- "$1/processing/"*-a-checkpoint
+    meta="$1/.dirspool"
+    completion="$spool/outbox/${1##*/}/status.json"
+    task="$meta/tasks/default"
+    first="$task/attempts/0001"
+    second="$task/attempts/0002"
+    set -- "$task/attempts/"*
+    [ "$#" -eq 2 ] || fail 'expected exactly two attempts'
+    grep -Fxq 'first stdout' "$first/stdout.log" || fail 'first stdout was lost'
+    grep -Fxq 'first stderr' "$first/stderr.log" || fail 'first stderr was lost'
+    grep -Eq '"exit_code"[[:space:]]*:[[:space:]]*7([[:space:],}]|$)' "$first/result.json" || fail 'first failure was not recorded'
+    grep -q '"retry_at"' "$first/result.json" || fail 'first result lacks its retry deadline'
+    grep -Fxq 'resumed from checkpoint' "$second/stdout.log" || fail 'retry ran early or did not resume from the checkpoint'
+    grep -Fxq 'second stderr' "$second/stderr.log" || fail 'second stderr was lost'
+    grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$second/result.json" || fail 'retry did not succeed'
+    grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$completion" || fail 'worker did not publish success'
+}
+
+# While the only worker slot is waiting on a retry, a later job can use it.
+submit_checkpoint_job "$root/drain" 2
+later="$spool/staging/b-later"
+mkdir "$later"
+cat > "$later/job.yaml" <<'YAML'
+command: [sh, -c, 'set -e; set -- "$DIRSPOOL_PROJECT_DIR"/../*-a-checkpoint/.dirspool/tasks/default/attempts; test -s "$1/0001/result.json"; test ! -e "$1/0002/intent.json"; echo ran-during-retry-wait']
+YAML
+mv "$later" "$spool/inbox/b-later"
+"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain retries'
+check_checkpoint_job "$spool"
+set -- "$spool/processing/"*-b-later
+later_log="$1/.dirspool/tasks/default/attempts/0001/stdout.log"
+grep -Fxq 'ran-during-retry-wait' "$later_log" || fail 'a delayed retry held the worker slot'
+
+# Restart during the delay, even without the task/job status projections.
+submit_checkpoint_job "$root/restart" 3
+"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
+worker=$!
+checks=0
+while :; do
+    set -- "$spool/processing/"*-a-checkpoint
+    meta="$1/.dirspool"
+    task="$meta/tasks/default"
+    if grep -Eq '"retry-wait"[[:space:]]*:[[:space:]]*1' "$meta/status.json" 2>/dev/null; then
+        grep -Eq '"state"[[:space:]]*:[[:space:]]*"in_progress"' "$meta/status.json" || fail 'job not in progress between retries'
+        [ ! -e "$spool/outbox/${1##*/}" ] || fail 'job in retry-wait appeared in the outbox'
+        break
+    fi
+    kill -0 "$worker" 2>/dev/null || fail 'worker exited while a retry was outstanding'
+    checks=$((checks + 1))
+    [ "$checks" -lt 100 ] || fail 'first attempt did not enter retry-wait'
+    sleep 0.05
+done
+kill -TERM "$worker"
+status=0
+wait "$worker" || status=$?
+worker=
+[ "$status" -eq 1 ] || fail "expected interrupted drain status 1, got $status"
+[ ! -e "$task/attempts/0002/intent.json" ] || fail 'retry started before the first worker stopped'
+cp "$task/attempts/0001/result.json" "$root/before-restart.json"
+rm "$meta/status.json" "$task/status.json"
+
+"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'restarted worker failed to drain the retry'
+check_checkpoint_job "$spool"
+cmp -s "$first/result.json" "$root/before-restart.json" || fail 'restart rewrote the first result or its eligibility time'
+
+printf '%s\n' 'Dirspool retries E2E passed'

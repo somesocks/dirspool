@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+mkdir -p "$DYD_BUILD/dyd/commands" "$DYD_BUILD/dyd/dependencies"
+cp "$DYD_STEM/dyd/assets/test" "$DYD_BUILD/dyd/commands/dyd-stem-run"
+chmod +x "$DYD_BUILD/dyd/commands/dyd-stem-run"
+ln -s "$DYD_STEM/dyd/dependencies/dirspool" "$DYD_BUILD/dyd/dependencies/dirspool"

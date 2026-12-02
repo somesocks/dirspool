@@ -1,0 +1,94 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Scheduling E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+spool=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-scheduling.XXXXXXXX")
+gates="$spool/gates"
+export SCHEDULE_SPOOL="$spool" SCHEDULE_GATES="$gates"
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$spool"
+}
+trap cleanup 0
+
+wait_for() {
+    description=$1
+    shift
+    checks=0
+    until "$@"; do
+        kill -0 "$worker" 2>/dev/null || fail "worker exited while waiting for $description"
+        checks=$((checks + 1))
+        [ "$checks" -lt 200 ] || fail "timed out waiting for $description"
+        sleep 0.05
+    done
+}
+
+mkdir -p "$gates" "$spool/inbox" "$spool/staging/a-hold"
+cat > "$spool/staging/a-hold/job.yaml" <<'YAML'
+command: [sh, -c, 'touch "$SCHEDULE_GATES/a.started"; until [ -f "$SCHEDULE_GATES/a.release" ]; do sleep 0.05; done']
+resources: {cpu: 1, memory: 1MiB}
+YAML
+mkdir "$spool/staging/b-wide"
+cat > "$spool/staging/b-wide/job.yaml" <<'YAML'
+command: [sh, -c, 'set -e; for job in a-hold c-fit; do set -- "$SCHEDULE_SPOOL/processing/"*-"$job"/.dirspool/tasks/default/attempts/0001/result.json; test -s "$1"; done; touch "$SCHEDULE_GATES/b.started"']
+resources: {cpu: 2, memory: 1MiB}
+YAML
+mkdir "$spool/staging/d-impossible"
+cat > "$spool/staging/d-impossible/job.yaml" <<'YAML'
+command: [sh, -c, 'touch "$SCHEDULE_GATES/d.started"']
+resources: {cpu: 1, memory: 3MiB}
+YAML
+
+for project in a-hold b-wide d-impossible; do
+    mv "$spool/staging/$project" "$spool/inbox/$project"
+done
+"$bin" run "$spool" --until-empty --max-tasks 3 --max-cpu 2 --max-memory 2MiB &
+worker=$!
+wait_for 'job A starting' test -f "$gates/a.started"
+set -- "$spool/processing/"*-b-wide
+b_job=$1
+b_attempt="$b_job/.dirspool/tasks/default/attempts/0001"
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"pending"' "$b_job/.dirspool/status.json" || fail 'job B was not pending while A used one CPU'
+[ ! -e "$spool/outbox/${b_job##*/}" ] || fail 'pending job B appeared in the outbox'
+set -- "$spool/processing/"*-a-hold
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"in_progress"' "$1/.dirspool/status.json" || fail 'job A was not in progress after launch'
+[ ! -e "$spool/outbox/${1##*/}" ] || fail 'running job A appeared in the outbox'
+
+# Submit C while A is active. C must use spare capacity without waiting for A.
+mkdir "$spool/staging/c-fit"
+cat > "$spool/staging/c-fit/job.yaml" <<'YAML'
+command: [sh, -c, 'touch "$SCHEDULE_GATES/c.started"; until [ -f "$SCHEDULE_GATES/c.release" ]; do sleep 0.05; done']
+resources: {cpu: 1, memory: 1MiB}
+YAML
+mv "$spool/staging/c-fit" "$spool/inbox/c-fit"
+wait_for 'job C backfilling ahead of B' test -f "$gates/c.started"
+[ ! -e "$b_attempt/intent.json" ] || fail 'job B was admitted while A and C were active'
+
+set -- "$spool/processing/"*-c-fit
+c_result="$1/.dirspool/tasks/default/attempts/0001/result.json"
+touch "$gates/c.release"
+wait_for 'job C completing' test -s "$c_result"
+[ ! -e "$b_attempt/intent.json" ] || fail 'job B was admitted before A finished'
+touch "$gates/a.release"
+
+status=0
+wait "$worker" || status=$?
+worker=
+[ "$status" -eq 0 ] || fail "drain exited with status $status"
+[ -f "$gates/b.started" ] || fail 'job B did not run after A and C completed'
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$b_attempt/result.json" || fail 'job B did not succeed'
+set -- "$spool/outbox/"*-d-impossible
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1/status.json" || fail 'oversized job was not rejected'
+grep -Fq 'exceeds worker limits' "$1/status.json" || fail 'oversized job has no actionable diagnostic'
+[ ! -e "$gates/d.started" ] || fail 'oversized job executed'
+
+printf '%s\n' 'Dirspool scheduling E2E passed'
