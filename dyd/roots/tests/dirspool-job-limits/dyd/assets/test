@@ -69,7 +69,7 @@ YAML
     mv "$matrix" "$spool/inbox/a-matrix"
     mv "$later" "$spool/inbox/b-later"
     mv "$invalid" "$spool/inbox/c-invalid"
-    "$bin" run "$spool" --until-empty --max-tasks 3 --max-cpu 3 --max-memory 3MiB &
+    "$bin" run "$spool" --backend=posix --until-empty --max-tasks 3 --max-cpu 3 --max-memory 3MiB &
     worker=$!
 
     wait_for_start 1

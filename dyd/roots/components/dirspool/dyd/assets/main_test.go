@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -19,7 +20,7 @@ func TestHelp(t *testing.T) {
 
 func TestWorkerLimits(t *testing.T) {
 	var stdout, stderr bytes.Buffer
-	args := []string{"run", t.TempDir(), "--until-empty", "--max-tasks", "2", "--max-cpu=3", "--max-memory", "4MiB"}
+	args := []string{"run", t.TempDir(), "--until-empty", "--backend=posix", "--max-tasks", "2", "--max-cpu=3", "--max-memory", "4MiB"}
 	if code := run(args, &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), "tasks=2 CPU=3 memory=4194304B") {
 		t.Fatalf("run = %d, diagnostics %q; want successful drain with chosen limits", code, stderr.String())
 	}
@@ -31,6 +32,48 @@ func TestInvalidWorkerLimits(t *testing.T) {
 		args := []string{"run", t.TempDir(), "--until-empty", "--max-memory=1GiB", flag}
 		if code := run(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), "positive") {
 			t.Errorf("run with %s = %d, diagnostics %q; want usage error", flag, code, stderr.String())
+		}
+	}
+}
+
+func TestDefaultBackend(t *testing.T) {
+	root := t.TempDir()
+	spool := filepath.Join(root, "spool")
+	args := []string{"run", spool, "--until-empty", "--max-memory=1GiB"}
+	code, diagnostic := 0, "backend: posix"
+	if runtime.GOOS == "linux" {
+		// An ordinary directory makes the startup failure deterministic and
+		// shows that Linux chooses cgroupv2 without an explicit backend flag.
+		args = append(args, "--cgroup-parent", root)
+		code, diagnostic = 1, "not a cgroup v2 filesystem"
+	}
+	var stdout, stderr bytes.Buffer
+	if got := run(args, &stdout, &stderr); got != code || !strings.Contains(stderr.String(), diagnostic) {
+		t.Errorf("run with defaults = %d, diagnostics %q; want %d and %q", got, stderr.String(), code, diagnostic)
+	}
+	if code != 0 {
+		if _, err := os.Lstat(spool); !os.IsNotExist(err) {
+			t.Errorf("startup failure touched the spool: %v", err)
+		}
+	}
+}
+
+func TestInvalidBackendOptions(t *testing.T) {
+	for _, tc := range []struct {
+		flags      []string
+		diagnostic string
+	}{
+		{[]string{"--backend=unknown"}, `unknown backend "unknown"`},
+		{[]string{"--backend=posix", "--cgroup-parent=/tmp"}, "--cgroup-parent is only valid with the cgroupv2 backend"},
+	} {
+		path := filepath.Join(t.TempDir(), "spool")
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"run", path, "--until-empty"}, tc.flags...)
+		if code := run(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), tc.diagnostic) {
+			t.Errorf("run with %v = %d, diagnostics %q; want usage error", tc.flags, code, stderr.String())
+		}
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Errorf("invalid options touched the spool: %v", err)
 		}
 	}
 }

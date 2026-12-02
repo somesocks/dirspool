@@ -44,7 +44,7 @@ printf '%s\n' "$result" | grep -Fq 'Valid project: 1 task.' || fail 'preflight d
 for name in matrix job-cap worker-cap; do
     mv "$root/$name" "$spool/inbox/$name"
 done
-dirspool run "$spool" --until-empty --max-tasks 2 --max-cpu 2 --max-memory 2MiB || fail 'worker did not drain'
+dirspool run "$spool" --backend=posix --until-empty --max-tasks 2 --max-cpu 2 --max-memory 2MiB || fail 'worker did not drain'
 
 set -- "$spool/outbox/"*-matrix/status.json
 grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$1" || fail 'worker did not accept the validated matrix'

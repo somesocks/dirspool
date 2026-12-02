@@ -55,7 +55,7 @@ mkdir -p "$bad/.dirspool"
 printf '%s\n' 'original metadata' > "$bad/.dirspool/status.json"
 mv "$bad" "$spool/inbox/reserved"
 
-dirspool run "$spool" --until-empty || fail 'worker did not exit successfully'
+dirspool run "$spool" --backend=posix --until-empty || fail 'worker did not exit successfully'
 
 id="$stamp-example"
 job="$spool/processing/$id"

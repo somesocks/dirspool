@@ -81,7 +81,7 @@ cat > "$later/job.yaml" <<'YAML'
 command: [sh, -c, 'set -e; set -- "$DIRSPOOL_PROJECT_DIR"/../*-a-checkpoint/.dirspool/tasks/default/attempts; test -s "$1/0001/result.json"; test ! -e "$1/0002/intent.json"; echo ran-during-retry-wait']
 YAML
 mv "$later" "$spool/inbox/b-later"
-"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain retries'
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain retries'
 check_checkpoint_job "$spool"
 set -- "$spool/processing/"*-b-later
 later_log="$1/.dirspool/tasks/default/attempts/0001/stdout.log"
@@ -89,7 +89,7 @@ grep -Fxq 'ran-during-retry-wait' "$later_log" || fail 'a delayed retry held the
 
 # Restart during the delay, even without the task/job status projections.
 submit_checkpoint_job "$root/restart" 3
-"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
 worker=$!
 checks=0
 while :; do
@@ -115,7 +115,7 @@ worker=
 cp "$task/attempts/0001/result.json" "$root/before-restart.json"
 rm "$meta/status.json" "$task/status.json"
 
-"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'restarted worker failed to drain the retry'
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'restarted worker failed to drain the retry'
 check_checkpoint_job "$spool"
 cmp -s "$first/result.json" "$root/before-restart.json" || fail 'restart rewrote the first result or its eligibility time'
 

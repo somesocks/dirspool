@@ -46,7 +46,7 @@ timeout: 750ms
 YAML
 mv "$hangs" "$spool/inbox/a-hangs"
 mv "$quick" "$spool/inbox/b-quick"
-dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain'
+dirspool run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain'
 
 set -- "$spool/processing/"*-a-hangs
 meta="$1/.dirspool"

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"dirspool/internal/backend"
 	"dirspool/internal/resources"
 	"dirspool/internal/spool"
 )
@@ -148,10 +149,12 @@ func runWorker(args []string, stdout, stderr io.Writer) int {
 
 Wait for new submissions when idle unless --until-empty is set.
 
-  --until-empty    Exit after draining outstanding work
-  --max-tasks N    Concurrent task slots (default: logical CPU count)
-  --max-cpu N      Total CPU reservation (default: logical CPU count)
-  --max-memory N   Total reserved bytes, e.g. 8GiB (default: 80% of physical RAM)
+  --until-empty        Exit after draining outstanding work
+  --backend NAME       cgroupv2 (default on Linux) or posix (default on macOS)
+  --cgroup-parent DIR  Parent cgroup directory (cgroupv2 only; default: current cgroup)
+  --max-tasks N        Concurrent task slots (default: logical CPU count)
+  --max-cpu N          Total CPU reservation (default: logical CPU count)
+  --max-memory N       Total reserved bytes, e.g. 8GiB (default: 80% of physical RAM)
 `
 	var path string
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -161,6 +164,9 @@ Wait for new submissions when idle unless --until-empty is set.
 	flags.SetOutput(stderr)
 	flags.Usage = func() {} // Print help on stdout, and diagnostics on stderr.
 	untilEmpty := flags.Bool("until-empty", false, "")
+	var config backend.Config
+	flags.StringVar(&config.Name, "backend", backend.DefaultName(), "")
+	flags.StringVar(&config.CgroupParent, "cgroup-parent", "", "")
 	limits := resources.Limits{}
 	cpus := runtime.NumCPU()
 	flags.IntVar(&limits.Tasks, "max-tasks", cpus, "")
@@ -188,6 +194,10 @@ Wait for new submissions when idle unless --until-empty is set.
 		fmt.Fprint(stderr, runUsage)
 		return 2
 	}
+	if err := config.Validate(); err != nil {
+		fmt.Fprintf(stderr, "dirspool: %v\n", err)
+		return 2
+	}
 	if limits.Memory == 0 {
 		memory, err := resources.DefaultMemoryLimit()
 		if err != nil {
@@ -202,7 +212,7 @@ Wait for new submissions when idle unless --until-empty is set.
 	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
-	if err := spool.Run(ctx, path, stderr, limits, *untilEmpty); err != nil {
+	if err := spool.Run(ctx, path, stderr, limits, *untilEmpty, config); err != nil {
 		fmt.Fprintf(stderr, "dirspool: %v\n", err)
 		return 1
 	}

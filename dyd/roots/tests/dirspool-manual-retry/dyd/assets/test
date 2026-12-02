@@ -30,7 +30,7 @@ ln -s inputs/data "$project/input"
 mv "$project" "$spool/inbox/sweep"
 
 drain() {
-    dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB
+    dirspool run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB
 }
 
 check_run() (

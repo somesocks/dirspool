@@ -40,14 +40,14 @@ wait_for() {
 mkdir -p "$spool/inbox"
 submit a-done 'command: [echo, first]'
 submit b-invalid 'command: []'
-"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'initial drain failed'
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'initial drain failed'
 submit c-hold "command: [sh, -c, 'touch ready; until [ -e release ]; do sleep 0.05; done']"
 submit d-queued 'command: [echo, after]'
 summary=$("$bin" status "$spool") || fail 'status failed while worker was stopped'
 printf '%s\n' "$summary" | grep -Fxq 'Pending (2)' || fail 'status did not find both inbox submissions'
 printf '%s\n' "$summary" | grep -Fq '"inbox/c-hold": awaiting intake' || fail 'status did not identify the inbox path'
 
-"$bin" run "$spool" --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
+"$bin" run "$spool" --backend=posix --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
 worker=$!
 hold_ready() {
     set -- "$spool/processing/"*-c-hold/.dirspool/tasks/default/work

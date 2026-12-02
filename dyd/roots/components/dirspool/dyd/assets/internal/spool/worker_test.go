@@ -20,6 +20,8 @@ var serialLimits = resources.Limits{Tasks: 1, Request: resources.DefaultRequest(
 
 type runnerFunc func(context.Context, backend.Request) (backend.Outcome, error)
 
+func (runnerFunc) Identity(id string) backend.Identity { return (backend.POSIX{}).Identity(id) }
+
 func (f runnerFunc) Run(ctx context.Context, req backend.Request) (backend.Outcome, error) {
 	return f(ctx, req)
 }
@@ -128,6 +130,42 @@ func TestUnconfirmedCleanupBlocksRestart(t *testing.T) {
 	readRecord(t, filepath.Join(p.task, "status.json"), &got)
 	if got.State != "blocked" {
 		t.Fatalf("task status = %+v; want blocked", got)
+	}
+	assertAbsent(t, filepath.Join(p.attempt, "result.json"))
+	assertAbsent(t, filepath.Dir(outboxStatus(root, p.id)))
+}
+
+type cgroupRunnerStub struct {
+	runnerFunc
+	parent string
+}
+
+func (r cgroupRunnerStub) Identity(id string) backend.Identity {
+	return backend.Identity{Backend: backend.CgroupV2Name, Cgroup: filepath.Join(r.parent, "dirspool-"+id)}
+}
+
+func TestCgroupIntentBlocksRestartWithoutResult(t *testing.T) {
+	root, p := submission(t)
+	uncertain := errors.New("cgroup cleanup unconfirmed")
+	runner := cgroupRunnerStub{parent: t.TempDir()}
+	runner.runnerFunc = func(_ context.Context, req backend.Request) (backend.Outcome, error) {
+		var started intent
+		if err := readJSON(filepath.Join(p.attempt, "intent.json"), &started); err != nil {
+			return backend.Outcome{}, err
+		}
+		if started.ExecutionID != req.ExecutionID || started.Identity != runner.Identity(req.ExecutionID) || req.Resources != serialLimits.Request {
+			t.Errorf("unexpected intent %+v or resources %v", started, req.Resources)
+		}
+		return backend.Outcome{}, uncertain
+	}
+	if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, runner); !errors.Is(err, uncertain) {
+		t.Fatalf("initial drain error = %v; want %v", err, uncertain)
+	}
+	// The next worker uses POSIX, but recovery must report the original
+	// backend and not treat an unverified cgroup path as proof of cleanup.
+	err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, neverRun(t))
+	if err == nil || !strings.Contains(err.Error(), "cgroupv2 (") || !strings.Contains(err.Error(), runner.parent) {
+		t.Fatalf("restarted drain error = %v; want blocked cgroup attempt", err)
 	}
 	assertAbsent(t, filepath.Join(p.attempt, "result.json"))
 	assertAbsent(t, filepath.Dir(outboxStatus(root, p.id)))

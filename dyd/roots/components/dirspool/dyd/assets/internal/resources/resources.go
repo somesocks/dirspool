@@ -1,4 +1,4 @@
-// Package resources defines declared POSIX reservations and worker capacity.
+// Package resources defines declared task reservations and worker capacity.
 package resources
 
 import (

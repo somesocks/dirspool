@@ -51,7 +51,7 @@ YAML
 for project in a-hold b-wide d-impossible; do
     mv "$spool/staging/$project" "$spool/inbox/$project"
 done
-"$bin" run "$spool" --until-empty --max-tasks 3 --max-cpu 2 --max-memory 2MiB &
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 3 --max-cpu 2 --max-memory 2MiB &
 worker=$!
 wait_for 'job A starting' test -f "$gates/a.started"
 set -- "$spool/processing/"*-b-wide

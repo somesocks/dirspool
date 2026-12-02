@@ -38,7 +38,7 @@ mv "$project" "$spool/inbox/sweep"
 
 # Job and matrix variables must override the worker environment.
 export GREETING=wrong MODE=wrong SEED=wrong
-dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain matrix'
+dirspool run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain matrix'
 set -- "$spool/processing/"*-sweep
 job=$1
 meta="$job/.dirspool"
@@ -77,7 +77,7 @@ check_variants
 
 # A committed outbox entry leaves its project and attempt history alone.
 printf '%s\n' 'invalid: cannot use this definition' > "$job/job.yaml"
-dirspool run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker did not skip the completed matrix'
+dirspool run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker did not skip the completed matrix'
 cmp -s "$meta/manifest.json" "$spool/resolved.json" || fail 'restart rewrote the manifest'
 cmp -s "$completion" "$spool/completion.json" || fail 'restart rewrote the completion'
 check_variants

@@ -15,13 +15,15 @@ With `--until-empty`, the worker exits successfully once no nonterminal work rem
 ```sh
 dirspool run ./spool
 dirspool run ./spool --until-empty --max-tasks 8 --max-cpu 8 --max-memory 28GiB
+dirspool run ./spool --cgroup-parent /path/to/cgroup # Linux
+dirspool run ./spool --backend=posix # accounting only
 dirspool validate ./project
 dirspool status ./spool
 dirspool cancel ./spool JOB_ID
 dirspool retry ./spool JOB_ID
 ```
 
-The backend is POSIX. Worker CPU and task-slot limits default to the logical CPUs available to the worker. The memory budget defaults to 80% of detected physical RAM, not a container quota. CLI flags override these worker limits; validate and report the effective limits at startup. Job defaults are one CPU and 1 GiB per task, no extra job-wide caps, no retries, zero retry delay, and unlimited runtime.
+The default backend is cgroup v2 on Linux and POSIX on macOS. Worker CPU and task-slot limits default to the logical CPUs available to the worker. The memory budget defaults to 80% of detected physical RAM, not a container quota. CLI flags override these worker limits; validate and report the effective limits at startup. Job defaults are one CPU and 1 GiB per task, no extra job-wide caps, no retries, zero retry delay, and unlimited runtime.
 
 `dirspool validate PROJECT` checks a project directory before submission using the same project and `job.yaml` rules as intake, including job resource caps. On success it reports the resolved task count, including matrix filters. It does not modify the project, execute its command, or check a specific worker’s capacity or spool collisions.
 
@@ -141,15 +143,17 @@ Only one worker may schedule a spool at a time. A second worker must fail withou
 
 ## 8. Execution backends
 
-POSIX is the supported backend. Backend selection, if added, is worker-level; an unavailable backend must be reported rather than silently replaced.
+Backend selection is worker-level: `--backend=posix` or `--backend=cgroupv2`. If the selected backend is unavailable, including when selected by default, fail startup before intake. Never silently use a different backend.
 
 ### POSIX (Linux/macOS)
 
 Launch the entry point in a dedicated process group. The direct entry point defines the attempt lifetime and must wait for children whose work counts toward it. Capture the entry point's status and clean up remaining group members before committing a result. On timeout, job cancellation, or worker shutdown, send `SIGTERM` to the group and give the entry point a bounded grace period to exit. Terminate any remaining group members and verify cleanup before releasing reservations. CPU and memory reservations are accounting only. Descendants can leave the group, and cleanup cannot reliably be established after a worker crash. Assume cooperative workloads.
 
-### cgroup v2 (Linux, deferred)
+### cgroup v2 (Linux)
 
-A future Linux backend may enforce CPU and memory limits from the start of execution. CPU usage above quota is throttled; exceeding a memory limit can result in an OOM failure. The backend must report missing support, verify cleanup before releasing reservations, and not claim security isolation.
+Dirspool creates and configures a cgroup for each attempt under `--cgroup-parent`, or under the worker's current cgroup when omitted. The parent must support creating and launching into child cgroups with both CPU and memory controls. Dirspool does not reconfigure the parent. The command starts inside its cgroup with limits derived from the task request. CPU usage above quota is throttled; hitting the page-rounded memory limit can lead to OOM. No separate swap limit is set. Worker and job caps still govern admission, and limits imposed by ancestor cgroups still apply.
+
+When the entry point exits, or on timeout, cancellation, or shutdown, kill remaining processes in the cgroup, confirm it is empty, and remove it before committing a result. A new POSIX process group or session does not exempt a descendant from cgroup cleanup. Do not treat this backend as a security sandbox.
 
 ## 9. Lifecycle, retries and control
 
@@ -181,7 +185,7 @@ Manual retry requires no running worker. The new submission goes through normal 
 
 The resolved manifest and attempt history are durable records. Task status and unfinished job status are projections. Metadata updates must not expose partially written records. Atomic visibility alone is not a power-loss guarantee.
 
-Persist `intent.json` with the unique execution identity before launch. Write `result.json` only after cleanup, with the variant, attempt number, timestamps, exit code or signal, termination reason, and available CPU time and peak memory. Omit unsupported metrics. An intent without a result does not prove that the workload stopped. POSIX marks the task `blocked`, exits nonzero, and neither relaunches the task nor signals a potentially reused PID. A future cgroup backend may reconcile an interrupted attempt only after establishing workload identity and confirming cleanup. No exactly-once guarantee for arbitrary scripts.
+Persist `intent.json` with the unique execution identity before launch. Write `result.json` only after cleanup, with the variant, attempt number, timestamps, exit code or signal, termination reason, and available CPU time and peak memory. Omit unsupported metrics. An intent without a result does not prove that the workload stopped. Mark the task `blocked`, exit nonzero, and do not relaunch the task or act on an unverified PID or cgroup path. A cgroup v2 intent records the assigned cgroup for diagnostics but does not authorize reclaiming it on restart. No exactly-once guarantee for arbitrary scripts.
 
 The no-replace atomic rename into `outbox/<id>/` is the completion commit. An entry must be complete when it becomes visible. For accepted jobs the `project` link points to `../../processing/<id>`; for rejections `project/` contains the original submission.
 
@@ -189,7 +193,7 @@ If interrupted before publication, finish the outstanding commit on restart with
 
 ## 11. Acceptance tests
 
-- Minimal job runs from a fresh spool with defaults; no service installation required.
+- A minimal job runs from a fresh spool when the platform's default backend is available; no service installation required.
 - Preflight is read-only and agrees with intake on project validity and resolved task count. A worker can still reject a valid project that exceeds its effective limits.
 - A continuous worker started on an empty spool handles successive submissions after going idle, holds the lock while waiting, and honors shutdown. `--until-empty` exits when the spool is drained.
 - Status reports inbox submissions, unfinished work, and committed outcomes without changing the spool or interfering with a running worker. A finished attempt without an outbox entry is not reported as a completed job.
@@ -204,5 +208,6 @@ If interrupted before publication, finish the outstanding commit on restart with
 - Success, failure, timeout, and interruption follow the retry policy; no overlapping attempts. Queue time does not consume timeout; delayed retries survive restart and keep the worker draining.
 - Cancellation works while a job is running or while the worker is stopped. Cancelled tasks do not launch or retry, finished results are preserved, and other jobs can still drain.
 - Direct child exit cleans up remaining workload; reservation release occurs only after cleanup.
+- Linux cgroup v2 enforces task limits from command launch and cleans up descendants even after they start a new POSIX session. An unusable backend fails startup without falling back.
 - POSIX targets Linux and macOS. Duplicate workers are rejected, and abrupt worker termination with unverifiable cleanup blocks the affected task rather than signalling an unverified process or rerunning the attempt.
 - SIGINT/SIGTERM cleanly stop scheduling and terminate workloads; queued work resumes on restart.

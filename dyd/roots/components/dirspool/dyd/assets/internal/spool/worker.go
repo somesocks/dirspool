@@ -18,10 +18,15 @@ import (
 
 const metadataDir = ".dirspool"
 
-// Run processes the spool using POSIX. Unless untilEmpty is set, it waits
-// for new submissions when idle.
-func Run(ctx context.Context, path string, diagnostics io.Writer, limits resources.Limits, untilEmpty bool) error {
-	return run(ctx, path, diagnostics, limits, untilEmpty, backend.POSIX{})
+// Run processes the spool using the selected backend. Unless untilEmpty is
+// set, it waits for new submissions when idle.
+func Run(ctx context.Context, path string, diagnostics io.Writer, limits resources.Limits, untilEmpty bool, config backend.Config) (err error) {
+	runner, err := config.Open(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, runner.Close()) }()
+	return run(ctx, path, diagnostics, limits, untilEmpty, runner)
 }
 
 func run(ctx context.Context, path string, diagnostics io.Writer, limits resources.Limits, untilEmpty bool, runner backend.Runner) error {
@@ -57,7 +62,11 @@ func run(ctx context.Context, path string, diagnostics io.Writer, limits resourc
 	if err := w.resumePublication(); err != nil {
 		return fmt.Errorf("resume outbox publication: %w", err)
 	}
-	fmt.Fprintf(diagnostics, "backend: posix (accounting only; no hard CPU or memory enforcement); limits: %s\n", limits)
+	name := runner.Identity("").Backend
+	if name == backend.POSIXName {
+		name += " (accounting only; no hard CPU or memory enforcement)"
+	}
+	fmt.Fprintf(diagnostics, "backend: %s; limits: %s\n", name, limits)
 	return w.schedule(ctx, untilEmpty)
 }
 

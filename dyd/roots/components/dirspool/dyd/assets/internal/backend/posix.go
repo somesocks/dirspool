@@ -1,4 +1,3 @@
-// Package backend supervises individual attempts independently of scheduling.
 package backend
 
 import (
@@ -16,33 +15,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type Request struct {
-	Command        []string
-	WorkDir        string
-	Env            []string
-	Timeout        time.Duration // Measured from command launch; zero is unlimited.
-	Stdout, Stderr *os.File
-}
-
-type Outcome struct {
-	Reason          string `json:"reason"`
-	Diagnostic      string `json:"diagnostic,omitempty"`
-	ExitCode        *int   `json:"exit_code,omitempty"`
-	Signal          string `json:"signal,omitempty"`
-	CPUTimeNS       *int64 `json:"cpu_time_ns,omitempty"`
-	PeakMemoryBytes *int64 `json:"peak_memory_bytes,omitempty"`
-}
-
-// A Runner returns an outcome for a completed or unlaunched workload. An
-// error means cleanup could not be established and no outcome may be committed.
-type Runner interface {
-	Run(context.Context, Request) (Outcome, error)
-}
-
-// ErrJobCancelled distinguishes a job cancellation request from worker shutdown.
-var ErrJobCancelled = errors.New("job cancellation requested")
-
 type POSIX struct{}
+
+func (POSIX) Identity(string) Identity { return Identity{Backend: POSIXName} }
+func (POSIX) Close() error             { return nil }
 
 const (
 	terminationGrace = time.Second
@@ -147,19 +123,7 @@ func (POSIX) Run(ctx context.Context, req Request) (Outcome, error) {
 	}
 
 	if state := cmd.ProcessState; state != nil {
-		status := state.Sys().(syscall.WaitStatus)
-		if status.Exited() {
-			code := status.ExitStatus()
-			out.ExitCode = &code
-			if out.Reason == "" {
-				out.Reason = "exit"
-			}
-		} else if status.Signaled() {
-			out.Signal = status.Signal().String()
-			if out.Reason == "" {
-				out.Reason = "signal"
-			}
-		}
+		recordExit(&out, state)
 		cpuTime := (state.UserTime() + state.SystemTime()).Nanoseconds()
 		out.CPUTimeNS = &cpuTime
 		if usage, ok := state.SysUsage().(*syscall.Rusage); ok {
@@ -171,6 +135,22 @@ func (POSIX) Run(ctx context.Context, req Request) (Outcome, error) {
 		}
 	}
 	return out, nil
+}
+
+func recordExit(out *Outcome, state *os.ProcessState) {
+	status := state.Sys().(syscall.WaitStatus)
+	if status.Exited() {
+		code := status.ExitStatus()
+		out.ExitCode = &code
+		if out.Reason == "" {
+			out.Reason = "exit"
+		}
+	} else if status.Signaled() {
+		out.Signal = status.Signal().String()
+		if out.Reason == "" {
+			out.Reason = "signal"
+		}
+	}
 }
 
 func stopReason(ctx context.Context) string {

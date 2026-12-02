@@ -29,7 +29,7 @@ printf '%s\n' 'command: [echo, resumed]' > "$spool/staging/z-queued/job.yaml"
 mv "$spool/staging/a-interrupt" "$spool/inbox/a-interrupt"
 mv "$spool/staging/z-queued" "$spool/inbox/z-queued"
 
-"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 2 --max-memory 2GiB &
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 2 --max-memory 2GiB &
 worker=$!
 checks=0
 while :; do
@@ -63,7 +63,7 @@ interrupted_done="$spool/outbox/${interrupted##*/}/status.json"
 grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$interrupted_done" || fail 'interruption without retries was not published'
 cp "$interrupted_done" "$spool/interrupted-completion.json"
 
-"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 2 --max-memory 2GiB || fail 'restarted worker failed to drain the spool'
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 2 --max-memory 2GiB || fail 'restarted worker failed to drain the spool'
 cmp -s "$result" "$spool/interrupted-result.json" || fail 'restart rewrote the interrupted result'
 cmp -s "$interrupted_done" "$spool/interrupted-completion.json" || fail 'restart rewrote the completion'
 grep -Fxq 'resumed' "$queued_attempt/stdout.log" || fail 'queued job did not run after restart'

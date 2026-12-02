@@ -295,7 +295,7 @@ func (w worker) admit(j *queuedJob, capacity *reservations, at time.Time, launch
 
 func (w worker) startAttempt(ctx context.Context, j *queuedJob, t taskInstance) (prepared, error) {
 	// The first durable intent, not reservation alone, starts the job.
-	err, attempt := prepareAttempt(ctx, t)
+	err, attempt := w.prepareAttempt(ctx, t)
 	if err != nil {
 		return prepared{}, fmt.Errorf("prepare job %s task %s: %w", j.id, t.spec.ID, err)
 	}

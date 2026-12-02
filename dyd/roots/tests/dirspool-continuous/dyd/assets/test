@@ -36,7 +36,7 @@ wait_for() {
 
 expect_locked() {
     status=0
-    output=$("$bin" run "$spool" --until-empty 2>&1) || status=$?
+    output=$("$bin" run "$spool" --backend=posix --until-empty 2>&1) || status=$?
     [ "$status" -eq 1 ] || fail "second worker exited with status $status: $output"
     printf '%s\n' "$output" | grep -Fq 'another worker holds the spool lock' || fail 'idle worker did not retain the spool lock'
 }
@@ -54,7 +54,7 @@ has_outcome() {
     [ "$#" -eq 1 ] && [ -f "$1" ] && grep -Eq "\"outcome\"[[:space:]]*:[[:space:]]*\"$expected\"" "$1"
 }
 
-"$bin" run "$spool" --max-tasks 1 --max-cpu 1 --max-memory 1GiB > "$root/worker.log" 2>&1 &
+"$bin" run "$spool" --backend=posix --max-tasks 1 --max-cpu 1 --max-memory 1GiB > "$root/worker.log" 2>&1 &
 worker=$!
 wait_for 'empty spool startup' test -d "$spool/outbox"
 expect_locked
@@ -78,6 +78,6 @@ wait "$worker" || status=$?
 worker=
 [ "$status" -eq 1 ] || fail "expected interruption exit status 1, got $status"
 grep -Fq 'context canceled' "$root/worker.log" || fail 'worker did not handle SIGTERM'
-"$bin" run "$spool" --until-empty || fail 'one-shot drain could not take the released lock'
+"$bin" run "$spool" --backend=posix --until-empty || fail 'one-shot drain could not take the released lock'
 
 printf '%s\n' 'Dirspool continuous worker E2E passed'

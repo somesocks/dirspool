@@ -1,0 +1,167 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'cgroupv2 E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -le 1 ] || fail 'expected at most one argument: the parent cgroup directory'
+parent=${1:-}
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-cgroupv2.XXXXXXXX")
+worker=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    rm -rf "$root"
+}
+trap cleanup 0
+
+# Ordinary directories are not cgroups. A failed backend startup never
+# processes submissions or silently falls back to POSIX.
+mkdir "$root/not-a-cgroup"
+if dirspool run "$root/not-opened" --until-empty --backend=cgroupv2 \
+        --cgroup-parent "$root/not-a-cgroup" > "$root/invalid.log" 2>&1; then
+    fail 'backend accepted a non-cgroup directory'
+fi
+[ ! -e "$root/not-opened" ] || fail 'backend touched the spool after startup failure'
+if [ "$(uname -s)" != Linux ]; then
+    grep -Fq 'cgroup v2 is only supported on Linux' "$root/invalid.log" || fail 'missing unsupported platform diagnostic'
+    printf '%s\n' 'Dirspool cgroupv2 E2E: startup rejection passed (non-Linux host)'
+    exit 0
+fi
+grep -Fq 'not a cgroup v2 filesystem' "$root/invalid.log" || fail 'missing invalid filesystem diagnostic'
+
+# Exercise the Linux default without an explicit --backend flag.
+set -- --until-empty --max-tasks=1 --max-cpu=1 --max-memory=64MiB
+if [ -n "$parent" ]; then
+    set -- "$@" --cgroup-parent "$parent"
+fi
+spool="$root/spool"
+if ! dirspool run "$spool" "$@" > "$root/probe.log" 2>&1; then
+    if [ -z "$parent" ] &&
+        grep -Eq 'no unified cgroup v2 entry|not a cgroup v2 filesystem|controller not enabled for children|permission denied|read-only file system|operation not permitted|function not implemented|open cgroup.kill: .*no such file' "$root/probe.log"; then
+        printf '%s\n' 'Dirspool cgroupv2 E2E: startup rejection passed; kernel exercise skipped:'
+        grep -F 'cgroupv2 startup:' "$root/probe.log"
+        exit 0
+    fi
+    grep . "$root/probe.log" >&2
+    fail 'could not start cgroupv2 worker'
+fi
+
+for name in limits timeout launch-error cancel; do
+    mkdir "$root/$name"
+done
+cat > "$root/limits/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+resources: {cpu: 1, memory: 48MiB}
+timeout: 10s
+YAML
+cat > "$root/limits/run.sh" <<'SH'
+set -eu
+path=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup)
+case "$path" in */dirspool-*) ;; *) exit 20 ;; esac
+group="/sys/fs/cgroup$path"
+[ "$(awk '1' "$group/cpu.max")" = '100000 100000' ]
+[ "$(awk '1' "$group/memory.max")" = '50331648' ]
+# Keep more memory live in a child than the configured cap. Whether the
+# kernel reclaims, swaps or kills it, the limit must register a hit.
+awk 'BEGIN { for (i = 1; i <= 56000; i++) blocks[i] = sprintf("%01024d", i) }' || :
+awk '$1 == "max" && $2 > 0 { hit = 1 } END { exit !hit }' "$group/memory.events"
+printf '%s\n' "$group" > cgroup.path
+# Leave a descendant in another POSIX session. The cgroup must still reap it.
+setsid sh -c 'echo "$$" > child.pid; exec sleep 60' &
+while [ ! -s child.pid ]; do sleep 0.02; done
+echo 'configured at launch'
+SH
+cat > "$root/timeout/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+resources: {cpu: 1, memory: 64MiB}
+timeout: 2s
+retries: 1
+YAML
+cat > "$root/timeout/run.sh" <<'SH'
+set -eu
+if [ "$DIRSPOOL_ATTEMPT" -eq 1 ]; then
+    awk -F: '$1 == "0" {print "/sys/fs/cgroup" $3}' /proc/self/cgroup > first.path
+    exec sleep 60
+fi
+[ ! -e "$(awk '1' first.path)" ]
+echo 'retried after cleanup'
+SH
+cat > "$root/launch-error/job.yaml" <<'YAML'
+command: [/no/such/dirspool-test-executable]
+resources: {cpu: 1, memory: 64MiB}
+YAML
+cat > "$root/cancel/job.yaml" <<'YAML'
+command: [sh, -c, 'touch ready; exec sleep 60']
+resources: {cpu: 1, memory: 64MiB}
+retries: 1
+YAML
+
+for name in limits timeout launch-error; do
+    mv "$root/$name" "$spool/inbox/$name"
+done
+dirspool run "$spool" "$@" || fail 'worker did not drain'
+
+record() {
+    grep -Eq "\"$2\"[[:space:]]*:[[:space:]]*\"$3\"" "$1" || fail "expected $2=$3 in $1"
+}
+removed() {
+    group=$(awk -F '"' '/"cgroup"/ {print $4}' "$1")
+    [ -n "$group" ] && [ ! -e "$group" ] || fail "cgroup not recorded or still exists: $group"
+}
+
+for completed in "$spool/processing/"*; do
+    task="$completed/.dirspool/tasks/default"
+    first="$task/attempts/0001"
+    record "$first/intent.json" backend cgroupv2
+    removed "$first/intent.json"
+    removed "$first/result.json"
+    case "${completed##*/}" in
+        *-limits)
+            record "$first/result.json" state succeeded
+            grep -Fxq 'configured at launch' "$first/stdout.log" || fail 'limits were not visible from the entry point'
+            grep -Fq "$(awk '1' "$task/work/cgroup.path")" "$first/intent.json" || fail 'entry point ran outside the recorded cgroup'
+            grep -Eq '"cpu_time_ns"[[:space:]]*:[[:space:]]*[0-9]+' "$first/result.json" || fail 'missing cgroup CPU usage'
+            pid=$(awk '1' "$task/work/child.pid")
+            if [ -r "/proc/$pid/status" ] && grep -Eq '^State:[[:space:]]+[^ZX]' "/proc/$pid/status" 2>/dev/null; then
+                fail 'descendant escaped cleanup by creating a POSIX session'
+            fi
+            ;;
+        *-timeout)
+            record "$first/result.json" reason timeout
+            second="$task/attempts/0002"
+            grep -Fxq 'retried after cleanup' "$second/stdout.log" || fail 'retry started before cleanup'
+            record "$second/result.json" state succeeded
+            removed "$second/result.json"
+            ;;
+        *-launch-error) record "$first/result.json" reason launch_error ;;
+        *) fail "unexpected job $completed" ;;
+    esac
+done
+
+mv "$root/cancel" "$spool/inbox/cancel"
+dirspool run "$spool" "$@" &
+worker=$!
+checks=0
+while :; do
+    job=$(printf '%s\n' "$spool/processing/"*-cancel)
+    task="$job/.dirspool/tasks/default"
+    [ ! -f "$task/work/ready" ] || break
+    kill -0 "$worker" 2>/dev/null || fail 'worker stopped before cancellation'
+    checks=$((checks + 1))
+    [ "$checks" -lt 200 ] || fail 'job did not become ready for cancellation'
+    sleep 0.05
+done
+dirspool cancel "$spool" "${job##*/}" || fail 'could not request cancellation'
+wait "$worker" || fail 'worker failed during cancellation cleanup'
+worker=
+record "$task/attempts/0001/result.json" reason cancelled
+removed "$task/attempts/0001/result.json"
+[ ! -e "$task/attempts/0002" ] || fail 'cancelled job retried'
+record "$spool/outbox/${job##*/}/status.json" outcome cancelled
+
+printf '%s\n' 'Dirspool cgroupv2 E2E passed'

@@ -23,10 +23,10 @@ import (
 const firstAttempt = 1
 
 type intent struct {
-	ExecutionID string    `json:"execution_id"`
-	Backend     string    `json:"backend"`
-	Attempt     int       `json:"attempt"`
-	StartedAt   time.Time `json:"started_at"`
+	ExecutionID string `json:"execution_id"`
+	backend.Identity
+	Attempt   int       `json:"attempt"`
+	StartedAt time.Time `json:"started_at"`
 }
 
 type result struct {
@@ -148,8 +148,15 @@ func (t taskInstance) readAttempt() (status, error) {
 	if started.ExecutionID == "" || started.Attempt != t.number {
 		return status{}, errors.New("attempt intent has invalid execution identity or number")
 	}
+	if err := started.Identity.Validate(started.ExecutionID); err != nil {
+		return status{}, err
+	}
 	if resultErr != nil {
-		return status{State: "blocked", Message: "interrupted attempt has no result; POSIX cleanup cannot be verified after restart"}, nil
+		workload := "POSIX"
+		if started.Backend == backend.CgroupV2Name {
+			workload = fmt.Sprintf("cgroupv2 (%s)", started.Cgroup)
+		}
+		return status{State: "blocked", Message: fmt.Sprintf("interrupted attempt has no result; %s cleanup cannot be verified after restart", workload)}, nil
 	}
 	if completed.intent != started || !maps.Equal(completed.Variant, t.spec.Variant) ||
 		completed.State != attemptState(completed.Outcome) || !completed.RetryAt.Equal(completed.eligibleRetry(t.definition.Retry)) {
@@ -194,7 +201,7 @@ type finished struct {
 	result
 }
 
-func prepareAttempt(ctx context.Context, t taskInstance) (error, prepared) {
+func (w worker) prepareAttempt(ctx context.Context, t taskInstance) (error, prepared) {
 	for _, dir := range []string{t.work, t.attempts, t.attempt} {
 		if err := ensureDir(dir); err != nil {
 			return err, prepared{}
@@ -203,8 +210,9 @@ func prepareAttempt(ctx context.Context, t taskInstance) (error, prepared) {
 	if err := ctx.Err(); err != nil {
 		return err, prepared{}
 	}
+	id := rand.Text()
 	a := prepared{taskInstance: t, intent: intent{
-		ExecutionID: rand.Text(), Backend: "posix", Attempt: t.number, StartedAt: now(),
+		ExecutionID: id, Identity: w.runner.Identity(id), Attempt: t.number, StartedAt: now(),
 	}}
 	if err := writeJSON(filepath.Join(t.attempt, "intent.json"), a.intent); err != nil {
 		return err, prepared{}
@@ -225,6 +233,7 @@ func (w worker) executeAttempt(ctx context.Context, a prepared) (error, finished
 		return a.block(errors.Join(err, stdOut.Close())), finished{}
 	}
 	outcome, runErr := w.runner.Run(ctx, backend.Request{
+		ExecutionID: a.ExecutionID, Resources: a.request(),
 		Command: a.definition.Command, WorkDir: a.work, Env: a.environment(),
 		Timeout: a.definition.Timeout, Stdout: stdOut, Stderr: stdErr,
 	})

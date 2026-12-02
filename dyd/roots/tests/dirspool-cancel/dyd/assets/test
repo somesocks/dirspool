@@ -47,7 +47,7 @@ command: [sh, -c, 'set -e; set -- "$DIRSPOOL_PROJECT_DIR"/../*-a-matrix/.dirspoo
 YAML
 mv "$matrix" "$spool/inbox/a-matrix"
 mv "$other" "$spool/inbox/b-other"
-"$bin" run "$spool" --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
+"$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB &
 worker=$!
 checks=0
 while :; do
@@ -88,7 +88,7 @@ grep -Fxq 'ran-after-cleanup' "$1/.dirspool/tasks/default/attempts/0001/stdout.l
 cp "$completion" "$root/committed.json"
 receipt=$("$bin" cancel "$spool" "$id") || fail 'repeated cancellation failed'
 printf '%s\n' "$receipt" | grep -Fq 'already completed' || fail 'repeated request did not report completed job'
-"$bin" run "$spool" --until-empty || fail 'restarting with a cancelled completion failed'
+"$bin" run "$spool" --backend=posix --until-empty || fail 'restarting with a cancelled completion failed'
 cmp -s "$completion" "$root/committed.json" || fail 'cancel or restart changed a committed outcome'
 
 printf '%s\n' 'Dirspool cancellation E2E passed'
