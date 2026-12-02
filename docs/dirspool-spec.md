@@ -153,7 +153,7 @@ Launch the entry point in a dedicated process group. The direct entry point defi
 
 Dirspool creates and configures a cgroup for each attempt under `--cgroup-parent`, or under the worker's current cgroup when omitted. The parent must support creating and launching into child cgroups with both CPU and memory controls. Dirspool does not reconfigure the parent. The command starts inside its cgroup with limits derived from the task request. CPU usage above quota is throttled; hitting the page-rounded memory limit can lead to OOM. No separate swap limit is set. Worker and job caps still govern admission, and limits imposed by ancestor cgroups still apply.
 
-When the entry point exits, or on timeout, cancellation, or shutdown, kill remaining processes in the cgroup, confirm it is empty, and remove it before committing a result. A new POSIX process group or session does not exempt a descendant from cgroup cleanup. Do not treat this backend as a security sandbox.
+When the entry point exits, or on timeout, cancellation, or shutdown, kill remaining processes in the cgroup subtree and confirm the whole subtree is empty before committing a result. Remove child cgroups and the attempt cgroup without crossing any mounts. If a directory cannot be removed but the original subtree is confirmed empty, record a warning with the result. If emptiness cannot be confirmed, block the attempt. A new POSIX process group or session does not exempt a descendant from cgroup cleanup. Do not treat this backend as a security sandbox.
 
 ## 9. Lifecycle, retries and control
 

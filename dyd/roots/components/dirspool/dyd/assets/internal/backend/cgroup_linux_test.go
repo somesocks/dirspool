@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -8,6 +9,8 @@ import (
 	"time"
 
 	"dirspool/internal/resources"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestCurrentCgroup(t *testing.T) {
@@ -41,7 +44,20 @@ func TestCgroupLimits(t *testing.T) {
 	}
 }
 
+func requireOpenat2(t *testing.T) {
+	t.Helper()
+	fd, err := unix.Openat2(unix.AT_FDCWD, ".", &unix.OpenHow{Flags: unix.O_PATH | unix.O_CLOEXEC})
+	if errors.Is(err, unix.ENOSYS) || errors.Is(err, unix.EPERM) {
+		t.Skipf("openat2 unavailable: %v", err)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	unix.Close(fd)
+}
+
 func TestWaitCgroupEmpty(t *testing.T) {
+	requireOpenat2(t)
 	for _, tc := range []struct {
 		events string
 		empty  bool
@@ -55,7 +71,7 @@ func TestWaitCgroupEmpty(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "cgroup.events"), []byte(tc.events), 0600); err != nil {
 			t.Fatal(err)
 		}
-		root, err := os.OpenRoot(dir)
+		root, err := os.Open(dir)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -64,5 +80,52 @@ func TestWaitCgroupEmpty(t *testing.T) {
 		if (err == nil) != tc.empty {
 			t.Errorf("waitCgroupEmpty with %q returned %v, want empty=%t", tc.events, err, tc.empty)
 		}
+	}
+}
+
+func TestOpenCgroupEntryRefusesMount(t *testing.T) {
+	requireOpenat2(t)
+	// Use an existing Linux mount to exercise the kernel guard without
+	// mounting anything or attempting to remove directories from /proc.
+	root, err := os.Open("/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	entry, err := openCgroupEntry(root, "proc", unix.O_RDONLY|unix.O_DIRECTORY)
+	if entry != nil {
+		entry.Close()
+	}
+	if !errors.Is(err, unix.EXDEV) {
+		t.Fatalf("open /proc from / = %v; want a mount boundary error", err)
+	}
+}
+
+func TestRemoveChildCgroups(t *testing.T) {
+	requireOpenat2(t)
+	dir := t.TempDir()
+	child := filepath.Join(dir, "child")
+	if err := os.MkdirAll(filepath.Join(child, "grandchild"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// On a regular filesystem, this file prevents rmdir. The cleanup must
+	// report the failure rather than try to unlink a control file.
+	control := filepath.Join(child, "cgroup.events")
+	if err := os.WriteFile(control, []byte("populated 0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := removeChildCgroups(root, time.Now().Add(cleanupTimeout)); err == nil {
+		t.Fatal("expected removal of the nonempty child to fail")
+	}
+	if _, err := os.Stat(control); err != nil {
+		t.Fatalf("control file should be left alone: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(child, "grandchild")); !os.IsNotExist(err) {
+		t.Fatalf("grandchild should be removed before its parent: %v", err)
 	}
 }

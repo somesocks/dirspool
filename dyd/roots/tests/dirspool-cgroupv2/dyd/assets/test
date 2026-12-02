@@ -10,10 +10,14 @@ fail() {
 parent=${1:-}
 root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-cgroupv2.XXXXXXXX")
 worker=
+nested_group=
 cleanup() {
     if [ -n "$worker" ]; then
         kill -TERM "$worker" 2>/dev/null || :
         wait "$worker" 2>/dev/null || :
+    fi
+    if [ -n "$nested_group" ] && [ -d "$nested_group" ]; then
+        rmdir "$nested_group/child/grandchild" "$nested_group/child" "$nested_group" 2>/dev/null || :
     fi
     rm -rf "$root"
 }
@@ -42,7 +46,7 @@ fi
 spool="$root/spool"
 if ! dirspool run "$spool" "$@" > "$root/probe.log" 2>&1; then
     if [ -z "$parent" ] &&
-        grep -Eq 'no unified cgroup v2 entry|not a cgroup v2 filesystem|controller not enabled for children|permission denied|read-only file system|operation not permitted|function not implemented|open cgroup.kill: .*no such file' "$root/probe.log"; then
+        grep -Eq 'no unified cgroup v2 entry|not a cgroup v2 filesystem|controller not enabled for children|permission denied|read-only file system|operation not permitted|function not implemented|open cgroup entry .*cgroup\.kill.*no such file' "$root/probe.log"; then
         printf '%s\n' 'Dirspool cgroupv2 E2E: startup rejection passed; kernel exercise skipped:'
         grep -F 'cgroupv2 startup:' "$root/probe.log"
         exit 0
@@ -163,5 +167,40 @@ record "$task/attempts/0001/result.json" reason cancelled
 removed "$task/attempts/0001/result.json"
 [ ! -e "$task/attempts/0002" ] || fail 'cancelled job retried'
 record "$spool/outbox/${job##*/}/status.json" outcome cancelled
+
+# An empty descendant cgroup left behind by a successful command must
+# not prevent cleanup and completion. Use two levels to test removal order.
+nested_spool="$root/nested-spool"
+mkdir -p "$nested_spool/inbox" "$root/nested"
+cat > "$root/nested/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+resources: {cpu: 1, memory: 64MiB}
+YAML
+cat > "$root/nested/run.sh" <<'SH'
+set -eu
+path=$(awk -F: '$1 == "0" {print $3}' /proc/self/cgroup)
+case "$path" in */dirspool-*) ;; *) exit 20 ;; esac
+group="/sys/fs/cgroup$path"
+printf '%s\n' "$group" > cgroup.path
+mkdir -p "$group/child/grandchild"
+echo 'created nested cgroups'
+SH
+mv "$root/nested" "$nested_spool/inbox/nested"
+rc=0
+dirspool run "$nested_spool" "$@" > "$root/nested.log" 2>&1 || rc=$?
+set -- "$nested_spool/processing/"*-nested
+job=$1
+task="$job/.dirspool/tasks/default"
+first="$task/attempts/0001"
+[ ! -f "$task/work/cgroup.path" ] || nested_group=$(awk '1' "$task/work/cgroup.path")
+grep -Fxq 'created nested cgroups' "$first/stdout.log" || fail 'job did not create nested cgroups'
+if [ "$rc" -ne 0 ]; then
+    grep . "$root/nested.log" >&2
+    fail "worker did not drain after nested cgroup cleanup (exit status $rc)"
+fi
+[ -n "$nested_group" ] && [ ! -e "$nested_group" ] || fail 'attempt cgroup was not removed'
+record "$first/result.json" state succeeded
+record "$nested_spool/outbox/${job##*/}/status.json" outcome succeeded
+nested_group=
 
 printf '%s\n' 'Dirspool cgroupv2 E2E passed'

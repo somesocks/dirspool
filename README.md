@@ -37,7 +37,7 @@ The dev suite runs Go tests and all end-to-end roots under `dyd/roots/tests/dirs
 | `dirspool-continuous` | One worker starts empty, handles successive submissions, and releases the spool lock on shutdown. |
 | `dirspool-status` | Inspect inbox, queued and running work, and completed outcomes while the worker holds the lock. |
 | `dirspool-validate` | Check a project before submission and verify that preflight and intake agree on its task count and job caps. |
-| `dirspool-cgroupv2` | Check startup rejection, limits at launch, descendant cleanup, timeout/retry, and cancellation on Linux. |
+| `dirspool-cgroupv2` | Check startup rejection, limits at launch, nested cgroup and process cleanup, timeout/retry, and cancellation on Linux. |
 
 Build and run just one scenario by naming its root and sprout:
 
@@ -151,7 +151,7 @@ dirspool run spool --cgroup-parent /sys/fs/cgroup/path/to/parent
 
 Linux selects `cgroupv2` automatically; you can also spell it out with `--backend=cgroupv2`. Without `--cgroup-parent`, Dirspool uses the worker's current cgroup. If that cgroup has no controllers enabled for children, as is typical for a login shell, pass a parent explicitly. The parent must allow Dirspool to create cgroups and have the `cpu` and `memory` controllers enabled for children. Dirspool checks that it can configure, launch into, and remove a test cgroup before opening the spool. It does not change the parent's settings or fall back to POSIX.
 
-Dirspool creates a fresh cgroup for each attempt and configures it before any job code runs. It sets a CPU bandwidth limit, not CPU affinity, and a memory limit rounded up to a page; it does not set a separate swap limit. Ancestor limits can be stricter. Once the entry point exits, or on timeout, cancellation, or shutdown, the worker kills any remaining processes in the cgroup, checks that it is empty, and removes it. Descendants that start new POSIX process groups or sessions are still covered as long as they remain in the cgroup. This is resource enforcement for trusted workloads, not a security sandbox.
+Dirspool creates a fresh cgroup for each attempt and configures it before any job code runs. It sets a CPU bandwidth limit, not CPU affinity, and a memory limit rounded up to a page; it does not set a separate swap limit. Ancestor limits can be stricter. Once the entry point exits, or on timeout, cancellation, or shutdown, the worker kills remaining processes in the cgroup subtree, verifies the subtree is empty, and removes any child cgroups before removing the attempt cgroup. Cleanup does not cross mounts. If a cgroup directory cannot be removed but the kernel still confirms the subtree is empty, Dirspool records a warning in the attempt result and releases the reservations. Descendants that start new POSIX process groups or sessions are still covered as long as they remain in the cgroup. This is resource enforcement for trusted workloads, not a security sandbox.
 
 ## Timeouts and automatic retries
 
