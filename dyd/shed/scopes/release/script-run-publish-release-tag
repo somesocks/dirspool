@@ -1,0 +1,24 @@
+#!/usr/bin/env sh
+
+set -eu
+
+if [ "$#" -gt 1 ]; then
+    printf 'usage: dryad run publish-release-tag --scope=release [-- remote]\n' >&2
+    exit 2
+fi
+
+version=$(cat "$DYD_GARDEN/dyd/roots/components/dirspool/dyd/traits/version")
+tag="release-$version"
+if [ -z "$version" ] || ! git -C "$DYD_GARDEN" check-ref-format "refs/tags/$tag"; then
+    printf 'invalid release tag: %s\n' "$tag" >&2
+    exit 1
+fi
+
+remote=${1:-origin}
+if git -C "$DYD_GARDEN" show-ref --verify --quiet "refs/tags/$tag"; then
+    printf 'reusing existing tag %s\n' "$tag"
+else
+    git -C "$DYD_GARDEN" tag "$tag"
+fi
+
+exec git -C "$DYD_GARDEN" push -- "$remote" "refs/tags/$tag:refs/tags/$tag"
