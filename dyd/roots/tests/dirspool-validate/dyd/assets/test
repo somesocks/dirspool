@@ -15,8 +15,8 @@ command: [sh, -c, 'echo "$SIDE:$SEED"']
 resources: {cpu: 1, memory: 1MiB}
 limits: {concurrency: 1, cpu: 1, memory: 1MiB}
 matrix:
-  dimensions: {SIDE: [north, south], SEED: [1, 2]}
-  exclude: [{SIDE: south, SEED: 2}]
+  dimensions: {SIDE: [north, south], SEED: ["1", "2"]}
+  exclude: [{SIDE: south, SEED: "2"}]
 YAML
 cat > "$root/job-cap/job.yaml" <<'YAML'
 command: [echo, should-not-run]

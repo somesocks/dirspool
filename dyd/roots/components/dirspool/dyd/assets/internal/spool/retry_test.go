@@ -43,7 +43,7 @@ func TestUntilEmptyExhaustsRetryBudget(t *testing.T) {
 
 func TestImmediateRetryKeepsQueuePosition(t *testing.T) {
 	root, _ := submission(t)
-	setRetryDefinition(t, root, "retries: 1\nmatrix: {dimensions: {X: [2, 1]}}\n")
+	setRetryDefinition(t, root, "retries: 1\nmatrix: {dimensions: {X: ['2', '1']}}\n")
 	var ran []string
 	runner := runnerFunc(func(_ context.Context, req backend.Request) (backend.Outcome, error) {
 		id := filepath.Base(filepath.Dir(req.WorkDir))

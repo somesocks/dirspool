@@ -95,7 +95,7 @@ func TestCommitAfterCleanup(t *testing.T) {
 func TestJobLimitsAreResolvedOnce(t *testing.T) {
 	root, p := submission(t)
 	incoming := filepath.Join(root, "inbox", "example")
-	def := "command: [echo]\nlimits: {concurrency: 1, cpu: 2, memory: 2GiB}\nmatrix: {dimensions: {X: [1, 2]}}\n"
+	def := "command: [echo]\nlimits: {concurrency: 1, cpu: 2, memory: 2GiB}\nmatrix: {dimensions: {X: ['1', '2']}}\n"
 	if err := os.WriteFile(filepath.Join(incoming, "job.yaml"), []byte(def), 0644); err != nil {
 		t.Fatal(err)
 	}

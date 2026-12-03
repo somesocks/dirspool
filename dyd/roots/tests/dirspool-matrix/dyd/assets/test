@@ -15,9 +15,9 @@ command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
 env: {GREETING: hello}
 matrix:
   dimensions:
-    SEED: [2, 1]
+    SEED: ["2", "1"]
     MODE: [slow, fast]
-  exclude: [{MODE: slow, SEED: 2}]
+  exclude: [{MODE: slow, SEED: "2"}]
 YAML
 cat > "$project/run.sh" <<'SH'
 #!/bin/sh

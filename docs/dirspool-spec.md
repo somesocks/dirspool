@@ -72,17 +72,17 @@ env:
   OMP_NUM_THREADS: "2"
 matrix:
   dimensions:
-    TEMPERATURE: [100, 200, 300, 400]
-    PRESSURE: [1, 2, 3]
+    TEMPERATURE: ["100", "200", "300", "400"]
+    PRESSURE: ["1", "2", "3"]
     SOLVER: [explicit, implicit]
   include:
-    - {TEMPERATURE: [100, 200]}
+    - {TEMPERATURE: ["100", "200"]}
     - {SOLVER: implicit}
   exclude:
-    - {TEMPERATURE: 400, PRESSURE: 3}
+    - {TEMPERATURE: "400", PRESSURE: "3"}
 ```
 
-`resources` applies to each task; `limits` applies to all concurrent tasks of this job. Omitted resources use the task defaults; omitted job limits impose no additional cap. CPU and concurrency are positive whole numbers; CPU is a reservation, not core affinity. Memory is a positive integer in bytes, optionally suffixed with `B`, `KiB`, `MiB`, `GiB`, or `TiB`. Reject invalid commands, invalid environment names or non-string environment values, negative retry counts or durations, unknown or duplicate keys, and requests that cannot fit at intake. Resolve defaults before execution.
+`resources` applies to each task; `limits` applies to all concurrent tasks of this job. Omitted resources use the task defaults; omitted job limits impose no additional cap. CPU and concurrency are positive whole numbers; CPU is a reservation, not core affinity. Memory is a positive integer in bytes, optionally suffixed with `B`, `KiB`, `MiB`, `GiB`, or `TiB`. Reject invalid commands, invalid environment names or non-string environment values, negative retry counts or durations, duplicate mapping keys, and requests that cannot fit at intake. Ignore unknown job fields. Resolve defaults before execution.
 
 Commands are argv arrays, executed without an implicit shell. The task starts in its work directory. Project-relative script arguments are not automatically rewritten; use an explicit shell entry point as above or use absolute paths obtained from the environment.
 
@@ -90,7 +90,7 @@ Commands are argv arrays, executed without an implicit shell. The task starts in
 
 No matrix means one task. Otherwise generate the Cartesian product of explicit dimension values, then filter:
 
-- A selector is a mapping of dimension names to a scalar or list of acceptable values.
+- A selector is a mapping of dimension names to a string or list of acceptable strings.
 - Within a selector, dimensions are ANDed; values within a dimension are ORed; omitted dimensions are wildcards.
 - Inclusion selectors are ORed. Absent or empty inclusions select the entire product.
 - Exclusion selectors are ORed and always win. Rules never add values or combinations.
@@ -98,7 +98,7 @@ No matrix means one task. Otherwise generate the Cartesian product of explicit d
 
 Example above yields 17 tasks (24 candidates, 18 included, 1 excluded). All tasks share the same command, resource requirements and retry policy. Conditional overrides, numerical generators, dynamic matrices, and templating are out of scope.
 
-Dimension names must be valid environment variable names. Pass variant values directly as environment variables. Reject collisions with explicit `env` keys or reserved `DIRSPOOL_*` names. Selectors match values of the same YAML type. Strings pass through unchanged; booleans are lowercase, integers are decimal, finite floats use a shortest round-trip representation (zero is `0`), null becomes `null`, and timestamps are rendered in UTC RFC 3339. Reject ambiguous string representations within a dimension.
+Dimension names must be valid environment variable names. Each dimension has a nonempty list of strings. Quote values such as `"1"` or `"true"` so YAML reads them as strings. Selectors match by exact string equality. Pass variant values unchanged as environment variables. Reject collisions with explicit `env` keys or reserved `DIRSPOOL_*` names.
 
 The single-task ID is `default`. Matrix IDs join `NAME=value` pairs in sorted dimension-name order with `+`. Lowercase ASCII letters, digits, `.`, `_`, and `-` in values stay literal; other UTF-8 bytes use uppercase `%HH` escapes. IDs over 255 bytes become `sha256-` followed by the lowercase hex digest of the complete encoded ID. Limit matrices to 32 dimensions, 4,096 candidates before filtering, 256 selectors per list, and 4 MiB of resolved variant keys and values.
 

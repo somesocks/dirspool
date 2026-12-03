@@ -5,13 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"slices"
-	"strconv"
 	"strings"
-	"time"
 
-	"go.yaml.in/yaml/v3"
+	"dirspool/internal/job/jobschema"
 )
 
 const (
@@ -28,57 +25,36 @@ type Variant struct {
 	Values map[string]string
 }
 
-// A dimension maps each canonical environment value to its YAML scalar tag.
-// This also distinguishes a number or boolean from a string of the same text.
-type dimension map[string]string
+type values map[string]bool
 
-type selector map[string]map[string]bool
+type selector map[string]values
 
-func expandMatrix(node *yaml.Node, env map[string]string) ([]Variant, error) {
-	dimensions := make(map[string]dimension)
-	var includeNode, excludeNode *yaml.Node
-	if err := mapping(node, "matrix", func(key string, value *yaml.Node) error {
-		switch key {
-		case "dimensions":
-			return mapping(value, "matrix.dimensions", func(name string, values *yaml.Node) error {
-				if err := validateEnvName(name); err != nil {
-					return fmt.Errorf("matrix dimension: %w", err)
-				}
-				if _, present := env[name]; present {
-					return fmt.Errorf("matrix dimension %q conflicts with env", name)
-				}
-				if values.Kind != yaml.SequenceNode || values.Tag != "!!seq" || len(values.Content) == 0 {
-					return fmt.Errorf("matrix dimension %q must have a nonempty value list", name)
-				}
-				d := make(dimension)
-				for _, v := range values.Content {
-					canonical, err := canonicalScalar(v)
-					if err != nil {
-						return fmt.Errorf("matrix dimension %q: %w", name, err)
-					}
-					if old, present := d[canonical]; present && old != v.Tag {
-						return fmt.Errorf("matrix dimension %q has an ambiguous string representation %q (%s and %s)", name, canonical, old, v.Tag)
-					}
-					d[canonical] = v.Tag
-				}
-				dimensions[name] = d
-				return nil
-			})
-		case "include":
-			includeNode = value
-		case "exclude":
-			excludeNode = value
-		default:
-			return fmt.Errorf("unknown matrix key %q", key)
-		}
-		return nil
-	}); err != nil {
-		return nil, err
-	}
-	if len(dimensions) == 0 || len(dimensions) > maxMatrixDimensions {
+func expandMatrix(matrix jobschema.Matrix, env map[string]string) ([]Variant, error) {
+	if len(matrix.Dimensions) == 0 || len(matrix.Dimensions) > maxMatrixDimensions {
 		return nil, fmt.Errorf("matrix must declare 1 to %d dimensions", maxMatrixDimensions)
 	}
-	keys := slices.Sorted(maps.Keys(dimensions))
+	keys := slices.Sorted(maps.Keys(matrix.Dimensions))
+	dimensions := make(map[string]values, len(keys))
+	for _, name := range keys {
+		if err := validateEnvName(name); err != nil {
+			return nil, fmt.Errorf("matrix dimension: %w", err)
+		}
+		if _, present := env[name]; present {
+			return nil, fmt.Errorf("matrix dimension %q conflicts with env", name)
+		}
+		axis := matrix.Dimensions[name]
+		if len(axis) == 0 {
+			return nil, fmt.Errorf("matrix dimension %q must have a nonempty value list", name)
+		}
+		d := make(values)
+		for _, v := range axis {
+			if strings.ContainsRune(v, 0) {
+				return nil, fmt.Errorf("matrix dimension %q has a value containing a NUL byte", name)
+			}
+			d[v] = true
+		}
+		dimensions[name] = d
+	}
 	axes := make([][]string, len(keys))
 	count := 1
 	for i, key := range keys {
@@ -88,11 +64,11 @@ func expandMatrix(node *yaml.Node, env map[string]string) ([]Variant, error) {
 		}
 		count *= len(axes[i])
 	}
-	include, err := parseSelectors(includeNode, "matrix.include", dimensions)
+	include, err := parseSelectors(matrix.Include, "matrix.include", dimensions)
 	if err != nil {
 		return nil, err
 	}
-	exclude, err := parseSelectors(excludeNode, "matrix.exclude", dimensions)
+	exclude, err := parseSelectors(matrix.Exclude, "matrix.exclude", dimensions)
 	if err != nil {
 		return nil, err
 	}
@@ -135,42 +111,38 @@ func expandMatrix(node *yaml.Node, env map[string]string) ([]Variant, error) {
 	return out, nil
 }
 
-func parseSelectors(node *yaml.Node, name string, dimensions map[string]dimension) ([]selector, error) {
-	if node == nil {
+func parseSelectors(rules *[]map[string]jobschema.SelectorValue, name string, dimensions map[string]values) ([]selector, error) {
+	if rules == nil {
 		return nil, nil
 	}
-	if node.Kind != yaml.SequenceNode || node.Tag != "!!seq" || len(node.Content) > maxMatrixSelectors {
+	if len(*rules) > maxMatrixSelectors {
 		return nil, fmt.Errorf("%s must be a list of up to %d selectors", name, maxMatrixSelectors)
 	}
-	var selectors []selector
-	for i, rule := range node.Content {
+	selectors := make([]selector, 0, len(*rules))
+	for i, rule := range *rules {
 		s := make(selector)
-		if err := mapping(rule, fmt.Sprintf("%s[%d]", name, i), func(key string, value *yaml.Node) error {
+		for _, key := range slices.Sorted(maps.Keys(rule)) {
 			d, ok := dimensions[key]
 			if !ok {
-				return fmt.Errorf("unknown dimension %q", key)
+				return nil, fmt.Errorf("%s selector %d: unknown dimension %q", name, i+1, key)
 			}
-			values := []*yaml.Node{value}
-			if value.Kind == yaml.SequenceNode && value.Tag == "!!seq" {
-				values = value.Content
+			choice := rule[key]
+			var requested []string
+			if choice.Option1 != nil {
+				requested = []string{*choice.Option1}
+			} else if choice.Option2 != nil {
+				requested = *choice.Option2
 			}
-			if len(values) == 0 {
-				return fmt.Errorf("selector for %q has no values", key)
+			if len(requested) == 0 {
+				return nil, fmt.Errorf("%s selector %d: selector for %q has no values", name, i+1, key)
 			}
-			s[key] = make(map[string]bool)
-			for _, v := range values {
-				canonical, err := canonicalScalar(v)
-				if err != nil {
-					return err
+			s[key] = make(values)
+			for _, v := range requested {
+				if !d[v] {
+					return nil, fmt.Errorf("%s selector %d: unknown value %q for dimension %q", name, i+1, v, key)
 				}
-				if d[canonical] != v.Tag {
-					return fmt.Errorf("unknown value %q (%s) for dimension %q", canonical, v.Tag, key)
-				}
-				s[key][canonical] = true
+				s[key][v] = true
 			}
-			return nil
-		}); err != nil {
-			return nil, fmt.Errorf("%s selector %d: %w", name, i+1, err)
 		}
 		selectors = append(selectors, s)
 	}
@@ -191,61 +163,6 @@ func anyMatch(selectors []selector, variant map[string]string) bool {
 		}
 	}
 	return false
-}
-
-func canonicalScalar(node *yaml.Node) (string, error) {
-	if node.Kind != yaml.ScalarNode {
-		return "", errors.New("matrix values must be scalars")
-	}
-	switch node.Tag {
-	case "!!str":
-		if strings.ContainsRune(node.Value, 0) {
-			return "", errors.New("matrix value contains a NUL byte")
-		}
-		return node.Value, nil
-	case "!!bool":
-		var value bool
-		if err := node.Decode(&value); err != nil {
-			return "", err
-		}
-		return strconv.FormatBool(value), nil
-	case "!!int":
-		var value any
-		if err := node.Decode(&value); err != nil {
-			return "", err
-		}
-		switch n := value.(type) {
-		case int:
-			return strconv.Itoa(n), nil
-		case int64:
-			return strconv.FormatInt(n, 10), nil
-		case uint64:
-			return strconv.FormatUint(n, 10), nil
-		}
-		return "", fmt.Errorf("invalid matrix integer %q", node.Value)
-	case "!!float":
-		var value float64
-		if err := node.Decode(&value); err != nil {
-			return "", err
-		}
-		if math.IsNaN(value) || math.IsInf(value, 0) {
-			return "", errors.New("matrix floats must be finite")
-		}
-		if value == 0 {
-			return "0", nil
-		}
-		return strconv.FormatFloat(value, 'g', -1, 64), nil
-	case "!!null":
-		return "null", nil
-	case "!!timestamp":
-		var value time.Time
-		if err := node.Decode(&value); err != nil {
-			return "", err
-		}
-		return value.UTC().Format(time.RFC3339Nano), nil
-	default:
-		return "", fmt.Errorf("unsupported matrix scalar type %q", node.Tag)
-	}
 }
 
 // TaskID is canonical for validated variants. Escape upper-case bytes as well

@@ -14,7 +14,7 @@ mkdir -p "$spool/inbox" "$project/inputs"
 cat > "$project/job.yaml" <<'YAML'
 # Retry copies this definition without rewriting it.
 command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
-matrix: {dimensions: {SEED: [2, 1]}}
+matrix: {dimensions: {SEED: ["2", "1"]}}
 YAML
 cat > "$project/run.sh" <<'SH'
 #!/bin/sh

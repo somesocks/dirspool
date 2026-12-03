@@ -4,11 +4,12 @@ Dirspool is a filesystem-native local compute spooler for Linux and macOS. It is
 
 ## Garden layout
 
-The garden has a tool root, a component root, and independent end-to-end test roots:
+The garden has tool and library roots, a component root, and independent end-to-end test roots:
 
 | Root | Purpose |
 | --- | --- |
 | `dyd/roots/tools/go` | Pinned Go SDK, selected for the build host's OS and architecture. |
+| `dyd/roots/libraries/dirspool-job-schema` | Dhall source for the `job.yaml` input shape. The Go codec is generated at build time and used by both Go build variants; don't check it in. |
 | `dyd/roots/components/dirspool` | The single Go module lives in `dyd/assets/`. The `output=build` variant produces the CLI; `output=tests` produces host-native Go test runners. |
 | `dyd/roots/tests/dirspool-*` | One end-to-end scenario per root, with the test script at `dyd/assets/test`. Each depends on the host CLI build; do not use `go run`. Use a separate temporary spool for each execution test. |
 
@@ -20,6 +21,8 @@ Use the `dev` scope under `dyd/shed/scopes/dev/`:
 
 - `dryad run build --scope=dev` builds the host CLI.
 - `dryad run test --scope=dev` runs Go tests and discovers all `dyd/roots/tests/dirspool-*` end-to-end roots.
+
+The pinned Dhall binary supports Linux amd64 and macOS amd64/arm64 build hosts. Linux arm64 is a cross-build target.
 
 Use the SDK declared by the garden rather than assuming `go` is on `PATH`. Root build scripts read inputs from `DYD_STEM` and write outputs to `DYD_BUILD`. Edit source under `dyd/roots/`; do not edit or commit generated `dyd/heap/` or `dyd/sprouts/`, or commit the local `dyd/shed/scopes/default` symlink. Pass `--scope=none` when a Dryad command should ignore the active scope.
 

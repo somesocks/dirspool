@@ -6,7 +6,7 @@ See the [implementation specification](docs/dirspool-spec.md) for the filesystem
 
 ## Build and test
 
-Install [Dryad](https://github.com/somesocks/dryad). The garden provisions a pinned Go SDK for the host, so a separate Go installation is not needed. A fresh build downloads the SDK.
+Install [Dryad](https://github.com/somesocks/dryad). The garden provisions pinned Go and Dhall tools; neither needs to be installed separately. The pinned Dhall tool supports Linux amd64 and macOS amd64/arm64 build hosts. You can cross-build the CLI for Linux arm64 from a supported host.
 
 ```sh
 dryad run build --scope=dev
@@ -48,6 +48,8 @@ dryad sprout run ./dyd/sprouts/tests/dirspool-posix-restart --scope=none
 ```
 
 The cgroup v2 and cgroup recovery tests skip their kernel exercises if the default cgroup parent cannot support them. To require the kernel exercise, pass a parent explicitly, for example `dryad sprout run --scope=none ./dyd/sprouts/tests/dirspool-cgroup-recovery -- /path/to/cgroup`.
+
+To change the `job.yaml` input shape, edit [`job.dhall`](dyd/roots/libraries/dirspool-job-schema/dyd/assets/job.dhall). Dryad generates the Go codec when building the CLI or tests. The built CLI does not need Dhall.
 
 ## Run a job
 
@@ -103,15 +105,15 @@ env: {OMP_NUM_THREADS: "1"}
 matrix:
   dimensions:
     MODE: [fast, slow]
-    SEED: [1, 2]
-  exclude: [{MODE: slow, SEED: 2}]
+    SEED: ["1", "2"]
+  exclude: [{MODE: slow, SEED: "2"}]
 ```
 
 This produces `MODE=fast+SEED=1`, `MODE=fast+SEED=2`, and `MODE=slow+SEED=1`. All tasks share the project files, command, and declared resources. Each task gets its own work directory, logs, and result. Worker environment values are overlaid by `env` (whose values must be strings) and variant variables; `DIRSPOOL_VARIANT` is a JSON object with string values. Dimension and environment names must be valid shell variable names, may not use the reserved `DIRSPOOL_` prefix, and may not overlap each other. A failed variant does not stop siblings. When all tasks are terminal, a job with any failures has outcome `failed` and reports the number of failed tasks.
 
-Each `include` or `exclude` entry is a selector. A selector ANDs its dimensions, ORs a list of acceptable values for a dimension, and treats omitted dimensions as wildcards. Absent or empty `include` selects the whole product; otherwise any matching inclusion selects a candidate. Exclusions always win. Selectors match declared values of the same YAML type and cannot add combinations. Duplicate values of the same type collapse; distinct types that convert to the same string are rejected, as are unknown selector values or a zero-task selection.
+Matrix values are strings and pass through unchanged. Quote values like `"1"` or `"true"` so YAML reads them as strings. Each `include` or `exclude` entry is a selector: it ANDs its dimensions, ORs a list of acceptable strings for a dimension, and treats omitted dimensions as wildcards. Absent or empty `include` selects the whole product; otherwise any matching inclusion selects a candidate. Exclusions always win. Selectors match by exact string equality and cannot add combinations. Duplicate values collapse; unknown selector values and zero-task selections are rejected.
 
-Strings pass through unchanged. Booleans are lowercase, integers are decimal, finite floats use a shortest round-trip representation (zero is `0`), null becomes `null`, and timestamps are rendered in UTC RFC 3339. Expansion is capped at 32 dimensions, 4,096 candidates before filtering, 256 selectors per list, and 4 MiB of resolved variant keys and values.
+Expansion is capped at 32 dimensions, 4,096 candidates before filtering, 256 selectors per list, and 4 MiB of resolved variant keys and values.
 
 Task IDs join `NAME=value` pairs in sorted name order with `+`. Lowercase ASCII letters, digits, `.`, `_`, and `-` in values stay literal; other UTF-8 bytes use uppercase `%HH` escapes. Escaping uppercase letters keeps values distinct on case-insensitive filesystems. IDs longer than 255 bytes become `sha256-` followed by the lowercase hex digest of the complete encoded ID. The worker saves the resolved task list once and admits tasks in lexicographic ID order within each job.
 

@@ -53,7 +53,7 @@ func TestReservationsRespectEachBudget(t *testing.T) {
 
 func TestMatrixAdmitsMultipleTasksWithinWorkerSlots(t *testing.T) {
 	root, p := submission(t)
-	def := "command: [echo]\nmatrix: {dimensions: {X: [3, 1, 2]}}\n"
+	def := "command: [echo]\nmatrix: {dimensions: {X: ['3', '1', '2']}}\n"
 	if err := os.WriteFile(filepath.Join(root, "inbox", "example", "job.yaml"), []byte(def), 0644); err != nil {
 		t.Fatal(err)
 	}

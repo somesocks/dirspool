@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+work="$DYD_BUILD/work"
+package="$DYD_BUILD/dyd/assets/jobschema"
+mkdir -p "$work" "$package"
+cp "$DYD_STEM/dyd/assets/"*.dhall "$work/"
+ln -s "$DYD_STEM/dyd/dependencies/dhall-codegen/dyd/assets" "$work/dhall-codegen"
+
+dhall text --file "$work/render.dhall" --output "$package/job.go"
+rm -r "$work"

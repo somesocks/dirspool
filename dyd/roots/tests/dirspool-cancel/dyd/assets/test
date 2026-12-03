@@ -24,7 +24,7 @@ other="$root/b-other"
 mkdir -p "$matrix" "$other" "$spool/inbox"
 cat > "$matrix/job.yaml" <<'YAML'
 command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
-matrix: {dimensions: {X: [3, 2, 1]}}
+matrix: {dimensions: {X: ["3", "2", "1"]}}
 retries: 1
 YAML
 cat > "$matrix/run.sh" <<'SH'

@@ -1,6 +1,7 @@
 package job
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"dirspool/internal/job/jobschema"
 	"dirspool/internal/resources"
 
 	"go.yaml.in/yaml/v3"
@@ -68,9 +70,9 @@ func decode(r io.Reader) (Definition, error) {
 	if len(data) > maxDefinitionSize {
 		return Definition{}, errors.New("job.yaml exceeds 64 KiB")
 	}
-	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
-	var doc yaml.Node
-	if err := decoder.Decode(&doc); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var input any
+	if err := decoder.Decode(&input); err != nil {
 		return Definition{}, fmt.Errorf("decode job.yaml: %w", err)
 	}
 	var extra yaml.Node
@@ -80,60 +82,17 @@ func decode(r io.Reader) (Definition, error) {
 		}
 		return Definition{}, errors.New("job.yaml must contain exactly one document")
 	}
-	if len(doc.Content) != 1 {
-		return Definition{}, errors.New("job.yaml must contain a mapping")
-	}
-	def := Definition{Resources: resources.DefaultRequest()}
-	var matrix *yaml.Node
-	err = mapping(doc.Content[0], "job.yaml", func(key string, value *yaml.Node) error {
-		switch key {
-		case "command":
-			if value.Kind != yaml.SequenceNode || value.Tag != "!!seq" {
-				return errors.New("command must be an argv array of strings")
-			}
-			def.Command = make([]string, 0, len(value.Content))
-			for _, arg := range value.Content {
-				if arg.Kind != yaml.ScalarNode || arg.Tag != "!!str" {
-					return errors.New("command must be an argv array of strings")
-				}
-				def.Command = append(def.Command, arg.Value)
-			}
-		case "resources":
-			return decodeResources(value, &def.Resources)
-		case "limits":
-			return decodeLimits(value, &def.Limits)
-		case "retries":
-			n, err := strconv.Atoi(value.Value)
-			if value.Kind != yaml.ScalarNode || value.Tag != "!!int" || err != nil {
-				return errors.New("retries must be a nonnegative integer")
-			}
-			def.Retry.Retries = n
-		case "retry_delay":
-			delay, err := nonnegativeDuration(value, "retry_delay")
-			def.Retry.Delay = delay
-			return err
-		case "timeout":
-			timeout, err := nonnegativeDuration(value, "timeout")
-			def.Timeout = timeout
-			return err
-		case "env":
-			def.Env = make(map[string]string)
-			return mapping(value, "env", func(key string, value *yaml.Node) error {
-				if value.Kind != yaml.ScalarNode || value.Tag != "!!str" {
-					return fmt.Errorf("env.%s must be a string", key)
-				}
-				def.Env[key] = value.Value
-				return nil
-			})
-		case "matrix":
-			matrix = value
-		default:
-			return fmt.Errorf("unknown job.yaml key %q", key)
-		}
-		return nil
-	})
+	err, parsed := jobschema.DecodeJob(input)
 	if err != nil {
-		return Definition{}, err
+		return Definition{}, fmt.Errorf("job.yaml: %w", err)
+	}
+	return resolve(parsed)
+}
+
+func resolve(input jobschema.Job) (Definition, error) {
+	def := Definition{Command: input.Command, Resources: resources.DefaultRequest()}
+	if input.Env != nil {
+		def.Env = *input.Env
 	}
 	if err := ValidateCommand(def.Command); err != nil {
 		return Definition{}, err
@@ -141,98 +100,95 @@ func decode(r io.Reader) (Definition, error) {
 	if err := ValidateEnv(def.Env); err != nil {
 		return Definition{}, err
 	}
-	if err := def.Limits.ValidateRequest(def.Resources); err != nil {
+	if err := def.resolveResources(input.Resources, input.Limits); err != nil {
+		return Definition{}, err
+	}
+	if input.Retries != nil {
+		def.Retry.Retries = *input.Retries
+	}
+	var err error
+	if def.Retry.Delay, err = nonnegativeDuration(input.RetryDelay, "retry_delay"); err != nil {
 		return Definition{}, err
 	}
 	if err := def.Retry.Validate(); err != nil {
 		return Definition{}, err
 	}
-	if matrix == nil {
+	if def.Timeout, err = nonnegativeDuration(input.Timeout, "timeout"); err != nil {
+		return Definition{}, err
+	}
+	if input.Matrix == nil {
 		def.Variants = []Variant{{ID: SingleTaskID, Values: map[string]string{}}}
 		return def, nil
 	}
-	def.Variants, err = expandMatrix(matrix, def.Env)
+	def.Variants, err = expandMatrix(*input.Matrix, def.Env)
 	return def, err
 }
 
-func mapping(node *yaml.Node, name string, field func(string, *yaml.Node) error) error {
-	if node.Kind != yaml.MappingNode || node.Tag != "!!map" {
-		return fmt.Errorf("%s must be a mapping", name)
-	}
-	seen := make(map[string]bool)
-	for fields := node.Content; len(fields) > 0; fields = fields[2:] {
-		key, value := fields[0], fields[1]
-		if key.Kind != yaml.ScalarNode || key.Tag != "!!str" {
-			return fmt.Errorf("%s keys must be strings (line %d)", name, key.Line)
+func (def *Definition) resolveResources(request *jobschema.Resources, limits *jobschema.Limits) error {
+	var err error
+	if request != nil {
+		if def.Resources.CPU, err = positiveInt(request.Cpu, def.Resources.CPU, "resources.cpu"); err != nil {
+			return err
 		}
-		if seen[key.Value] {
-			return fmt.Errorf("duplicate %s key %q (line %d)", name, key.Value, key.Line)
-		}
-		seen[key.Value] = true
-		if err := field(key.Value, value); err != nil {
+		if def.Resources.Memory, err = memoryQuantity(request.Memory, def.Resources.Memory, "resources.memory"); err != nil {
 			return err
 		}
 	}
-	return nil
-}
-
-func decodeResources(node *yaml.Node, request *resources.Request) error {
-	return mapping(node, "resources", func(key string, value *yaml.Node) error {
-		var err error
-		switch key {
-		case "cpu":
-			request.CPU, err = positiveInt(value, "resources.cpu")
-		case "memory":
-			request.Memory, err = memoryQuantity(value, "resources.memory")
-		default:
-			return fmt.Errorf("unknown resources key %q", key)
+	if limits != nil {
+		if def.Limits.Concurrency, err = positiveInt(limits.Concurrency, 0, "limits.concurrency"); err != nil {
+			return err
 		}
-		return err
-	})
-}
-
-func decodeLimits(node *yaml.Node, limits *resources.JobLimits) error {
-	return mapping(node, "limits", func(key string, value *yaml.Node) error {
-		var err error
-		switch key {
-		case "concurrency":
-			limits.Concurrency, err = positiveInt(value, "limits.concurrency")
-		case "cpu":
-			limits.CPU, err = positiveInt(value, "limits.cpu")
-		case "memory":
-			limits.Memory, err = memoryQuantity(value, "limits.memory")
-		default:
-			return fmt.Errorf("unknown limits key %q", key)
+		if def.Limits.CPU, err = positiveInt(limits.Cpu, 0, "limits.cpu"); err != nil {
+			return err
 		}
-		return err
-	})
+		if def.Limits.Memory, err = memoryQuantity(limits.Memory, 0, "limits.memory"); err != nil {
+			return err
+		}
+	}
+	return def.Limits.ValidateRequest(def.Resources)
 }
 
-func positiveInt(node *yaml.Node, field string) (int, error) {
-	n, err := strconv.Atoi(node.Value)
-	if node.Kind != yaml.ScalarNode || node.Tag != "!!int" || err != nil || n <= 0 {
+func positiveInt(value *int, fallback int, field string) (int, error) {
+	if value == nil {
+		return fallback, nil
+	}
+	if *value <= 0 {
 		return 0, fmt.Errorf("%s must be a positive whole number", field)
 	}
-	return n, nil
+	return *value, nil
 }
 
-func nonnegativeDuration(node *yaml.Node, field string) (time.Duration, error) {
-	d, err := time.ParseDuration(node.Value)
-	if node.Kind != yaml.ScalarNode || (node.Tag != "!!str" && node.Tag != "!!int") || err != nil || d < 0 {
+func nonnegativeDuration(value *jobschema.Quantity, field string) (time.Duration, error) {
+	if value == nil {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(quantityText(*value))
+	if err != nil || d < 0 {
 		return 0, fmt.Errorf("%s must be a nonnegative duration, e.g. 30s", field)
 	}
 	return d, nil
 }
 
-func memoryQuantity(node *yaml.Node, field string) (uint64, error) {
-	if node.Kind != yaml.ScalarNode || (node.Tag != "!!int" && node.Tag != "!!str") {
-		return 0, fmt.Errorf("%s must be a positive byte quantity", field)
+func memoryQuantity(value *jobschema.Quantity, fallback uint64, field string) (uint64, error) {
+	if value == nil {
+		return fallback, nil
 	}
-	n, err := resources.ParseMemory(node.Value)
+	n, err := resources.ParseMemory(quantityText(*value))
 	if err != nil {
 		return 0, fmt.Errorf("%s: %w", field, err)
 	}
 	return n, nil
+}
+
+// Quantities accept a YAML integer or a string with units.
+func quantityText(value jobschema.Quantity) string {
+	if value.Option1 != nil {
+		return strconv.Itoa(*value.Option1)
+	}
+	if value.Option2 != nil {
+		return *value.Option2
+	}
+	return ""
 }
 
 func ValidateEnv(env map[string]string) error {

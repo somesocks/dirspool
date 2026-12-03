@@ -3,8 +3,9 @@ set -eu
 
 export CGO_ENABLED=0 GOWORK=off
 assets="$DYD_BUILD/dyd/assets"
-mkdir -p "$assets/tests" "$DYD_BUILD/dyd/commands"
-cp -R "$DYD_STEM/dyd/assets" "$assets/source"
+mkdir -p "$assets/tests" "$DYD_BUILD/dyd/commands" "$assets/source/internal/job/jobschema"
+cp -R "$DYD_STEM/dyd/assets/." "$assets/source/"
+cp "$DYD_STEM/dyd/dependencies/job-schema/dyd/assets/jobschema/job.go" "$assets/source/internal/job/jobschema/"
 
 cd "$assets/source"
 module=$(go list -mod=readonly -m)

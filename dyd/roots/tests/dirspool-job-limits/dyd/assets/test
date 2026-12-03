@@ -42,7 +42,7 @@ run_case() {
     cat > "$matrix/job.yaml" <<'YAML'
 command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
 resources: {cpu: 1, memory: 1MiB}
-matrix: {dimensions: {SEED: [3, 1, 2]}}
+matrix: {dimensions: {SEED: ["3", "1", "2"]}}
 YAML
     printf 'limits: {%s: %s}\n' "$field" "$limit" >> "$matrix/job.yaml"
     cat > "$matrix/run.sh" <<'SH'

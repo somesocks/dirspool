@@ -11,14 +11,14 @@ func TestMatrixSpecificationExample(t *testing.T) {
 	def, err := decode(strings.NewReader(`command: [echo]
 matrix:
   dimensions:
-    TEMPERATURE: [100, 200, 300, 400]
-    PRESSURE: [1, 2, 3]
+    TEMPERATURE: ["100", "200", "300", "400"]
+    PRESSURE: ["1", "2", "3"]
     SOLVER: [explicit, implicit]
   include:
-    - {TEMPERATURE: [100, 200]}
+    - {TEMPERATURE: ["100", "200"]}
     - {SOLVER: implicit}
   exclude:
-    - {TEMPERATURE: 400, PRESSURE: 3}
+    - {TEMPERATURE: "400", PRESSURE: "3"}
 `))
 	if err != nil || len(def.Variants) != 17 {
 		t.Fatalf("expanded %d variants, err = %v; want 17", len(def.Variants), err)
@@ -35,12 +35,12 @@ func TestMatrixFiltersAndDeduplication(t *testing.T) {
 		want        []string
 	}{
 		{"no selectors", "", []string{"A=a+B=1", "A=a+B=2", "A=b+B=1", "A=b+B=2", "A=c+B=1", "A=c+B=2"}},
-		{"empty include", "  include: []\n  exclude: [{B: 1}]\n", []string{"A=a+B=2", "A=b+B=2", "A=c+B=2"}},
+		{"empty include", "  include: []\n  exclude: [{B: '1'}]\n", []string{"A=a+B=2", "A=b+B=2", "A=c+B=2"}},
 		{"wildcard", "  include: [{}]\n  exclude: [{A: [a, b]}]\n", []string{"A=c+B=1", "A=c+B=2"}},
-		{"and/or/exclusion", "  include: [{A: [a, b], B: 1}, {A: c, B: [1, 2]}, {A: a, B: 1}]\n  exclude: [{A: b}, {A: c, B: 1}]\n", []string{"A=a+B=1", "A=c+B=2"}},
+		{"and/or/exclusion", "  include: [{A: [a, b], B: '1'}, {A: c, B: ['1', '2']}, {A: a, B: '1'}]\n  exclude: [{A: b}, {A: c, B: '1'}]\n", []string{"A=a+B=1", "A=c+B=2"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			def, err := decode(strings.NewReader("command: [echo]\nmatrix:\n  dimensions: {B: [2, 1, 1], A: [c, a, b]}\n" + tc.rules))
+			def, err := decode(strings.NewReader("command: [echo]\nmatrix:\n  dimensions: {B: ['2', '1', '1'], A: [c, a, b]}\n" + tc.rules))
 			if ids := variantIDs(def.Variants); err != nil || !slices.Equal(ids, tc.want) {
 				t.Fatalf("IDs = %v, %v; want %v", ids, err, tc.want)
 			}
@@ -48,13 +48,14 @@ func TestMatrixFiltersAndDeduplication(t *testing.T) {
 	}
 }
 
-func TestMatrixScalarRepresentations(t *testing.T) {
-	def, err := decode(strings.NewReader("command: [echo]\nmatrix:\n  dimensions: {X: [TRUE, true, 0x11, 17, 1.25, null, 2026-01-02, 18446744073709551615, '']}\n"))
-	want := []string{"", "1.25", "17", "18446744073709551615", "2026-01-02T00:00:00Z", "null", "true"}
+func TestMatrixStringsPassThroughUnchanged(t *testing.T) {
+	def, err := decode(strings.NewReader("command: [echo]\nmatrix: {dimensions: {X: ['TRUE', '01', '2026-01-02', 'null', '']}}\n"))
+	want := []string{"", "01", "2026-01-02", "TRUE", "null"}
 	var values []string
 	for _, v := range def.Variants {
 		values = append(values, v.Values["X"])
 	}
+	slices.Sort(values)
 	if err != nil || !slices.Equal(values, want) {
 		t.Fatalf("values = %q, %v; want %q", values, err, want)
 	}
@@ -62,22 +63,26 @@ func TestMatrixScalarRepresentations(t *testing.T) {
 
 func TestRejectInvalidMatrices(t *testing.T) {
 	for _, tc := range []struct{ name, fields, want string }{
-		{"missing dimensions", "matrix: {}", "declare 1 to"},
-		{"bad axis name", "matrix: {dimensions: {a-b: [1]}}", "invalid environment name"},
-		{"reserved axis", "matrix: {dimensions: {DIRSPOOL_ATTEMPT: [1]}}", "reserved"},
-		{"env collision", "env: {X: custom}\nmatrix: {dimensions: {X: [1]}}", "conflicts with env"},
+		{"missing dimensions", "matrix: {}", "$.matrix.dimensions: missing required field"},
+		{"empty dimensions", "matrix: {dimensions: {}}", "declare 1 to"},
+		{"bad axis name", "matrix: {dimensions: {a-b: [one]}}", "invalid environment name"},
+		{"reserved axis", "matrix: {dimensions: {DIRSPOOL_ATTEMPT: [one]}}", "reserved"},
+		{"env collision", "env: {X: custom}\nmatrix: {dimensions: {X: [one]}}", "conflicts with env"},
 		{"reserved env", "env: {DIRSPOOL_JOB_ID: custom}", "reserved"},
 		{"empty axis", "matrix: {dimensions: {X: []}}", "nonempty value list"},
-		{"non-scalar", "matrix: {dimensions: {X: [[1]]}}", "must be scalars"},
-		{"ambiguous quoted", `matrix: {dimensions: {X: [1, "1"]}}`, "ambiguous string representation"},
-		{"ambiguous numeric", "matrix: {dimensions: {X: [1, 1.0]}}", "ambiguous string representation"},
-		{"unsupported scalar", "matrix: {dimensions: {X: [.inf]}}", "must be finite"},
-		{"unknown axis", "matrix: {dimensions: {X: [1]}, include: [{Y: 1}]}", "unknown dimension"},
-		{"unknown value", `matrix: {dimensions: {X: [1]}, exclude: [{X: "1"}]}`, "unknown value"},
-		{"empty selector values", "matrix: {dimensions: {X: [1]}, exclude: [{X: []}]}", "has no values"},
-		{"duplicate dimension", "matrix: {dimensions: {X: [1], X: [2]}}", "duplicate matrix.dimensions"},
-		{"duplicate selector key", "matrix: {dimensions: {X: [1, 2]}, include: [{X: 1, X: 2}]}", "duplicate matrix.include"},
-		{"zero selection", "matrix: {dimensions: {X: [1]}, exclude: [{}]}", "selects zero tasks"},
+		{"nested axis value", "matrix: {dimensions: {X: [[one]]}}", "$.matrix.dimensions.X[0]: expected string"},
+		{"numeric value", "matrix: {dimensions: {X: [1]}}", "$.matrix.dimensions.X[0]: expected string"},
+		{"boolean value", "matrix: {dimensions: {X: [true]}}", "$.matrix.dimensions.X[0]: expected string"},
+		{"null value", "matrix: {dimensions: {X: [null]}}", "$.matrix.dimensions.X[0]: expected string"},
+		{"nul value", `matrix: {dimensions: {X: ["bad\0value"]}}`, "NUL byte"},
+		{"numeric selector", "matrix: {dimensions: {X: ['1']}, include: [{X: 1}]}", "$.matrix.include[0].X:"},
+		{"mixed selector list", "matrix: {dimensions: {X: ['1', '2']}, include: [{X: ['1', 2]}]}", "$.matrix.include[0].X:"},
+		{"unknown axis", "matrix: {dimensions: {X: [one]}, include: [{Y: one}]}", "unknown dimension"},
+		{"unknown value", "matrix: {dimensions: {X: [one]}, exclude: [{X: two}]}", "unknown value"},
+		{"empty selector values", "matrix: {dimensions: {X: [one]}, exclude: [{X: []}]}", "has no values"},
+		{"duplicate dimension", "matrix: {dimensions: {X: [one], X: [two]}}", `mapping key "X" already defined`},
+		{"duplicate selector key", "matrix: {dimensions: {X: [one, two]}, include: [{X: one, X: two}]}", `mapping key "X" already defined`},
+		{"zero selection", "matrix: {dimensions: {X: [one]}, exclude: [{}]}", "selects zero tasks"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, err := decode(strings.NewReader("command: [echo]\n" + tc.fields))
