@@ -8,8 +8,6 @@ Check [GitHub Releases](https://github.com/somesocks/dirspool/releases) for preb
 
 ## Quickstart
 
-Start in an empty directory. On Linux, see [cgroup v2 setup](docs/dirspool-spec.md#cgroup-v2-linux) if you need to supply a cgroup parent with `--cgroup-parent`.
-
 ```sh
 mkdir -p hello spool/inbox
 printf '%s\n' 'command: [echo, hello]' > hello/job.yaml
@@ -18,7 +16,7 @@ dirspool run spool --until-empty
 dirspool status spool
 ```
 
-Finish writing the job before moving it into the inbox on the same filesystem. See the [job definition](docs/dirspool-spec.md#4-job-definition) for configuring your own jobs.
+The job and all resources should be fully prepared before moving it into the inbox. See the [job definition](docs/dirspool-spec.md#4-job-definition) for configuring your own jobs.
 
 ## Command reference
 
@@ -29,6 +27,8 @@ Finish writing the job before moving it into the inbox on the same filesystem. S
 | `dirspool status SPOOL` | Show pending jobs, active jobs, and completed outcomes. |
 | `dirspool cancel SPOOL JOB_ID` | Request cancellation of an accepted job. |
 | `dirspool retry SPOOL JOB_ID` | Resubmit a completed job as a new job. |
+
+The default POSIX backend accounts for CPU and memory reservations but does not enforce them. On Linux, use `--backend=cgroupv2` to opt in to [cgroup v2 enforcement](docs/dirspool-spec.md#cgroup-v2-linux).
 
 See the [CLI reference](docs/dirspool-spec.md#2-cli-and-worker-configuration) for flags and defaults.
 

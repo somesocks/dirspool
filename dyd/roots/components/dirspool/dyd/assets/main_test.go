@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -37,19 +36,10 @@ func TestInvalidWorkerLimits(t *testing.T) {
 }
 
 func TestDefaultBackend(t *testing.T) {
-	root := t.TempDir()
-	spool := filepath.Join(root, "spool")
-	args := []string{"run", spool, "--until-empty", "--max-memory=1GiB"}
-	code, diagnostic := 0, "backend: posix"
-	if runtime.GOOS == "linux" {
-		// An ordinary directory makes the startup failure deterministic and
-		// shows that Linux chooses cgroupv2 without an explicit backend flag.
-		args = append(args, "--cgroup-parent", root)
-		code, diagnostic = 1, "not a cgroup v2 filesystem"
-	}
+	args := []string{"run", t.TempDir(), "--until-empty", "--max-memory=1GiB"}
 	var stdout, stderr bytes.Buffer
-	if got := run(args, &stdout, &stderr); got != code || !strings.Contains(stderr.String(), diagnostic) {
-		t.Errorf("run with defaults = %d, diagnostics %q; want %d and %q", got, stderr.String(), code, diagnostic)
+	if code := run(args, &stdout, &stderr); code != 0 || !strings.Contains(stderr.String(), "backend: posix") {
+		t.Fatalf("run without --backend = %d, diagnostics %q; want a POSIX drain", code, stderr.String())
 	}
 }
 
@@ -59,6 +49,7 @@ func TestInvalidBackendOptions(t *testing.T) {
 		diagnostic string
 	}{
 		{[]string{"--backend=unknown"}, `unknown backend "unknown"`},
+		{[]string{"--cgroup-parent=/tmp"}, "--cgroup-parent is only valid with the cgroupv2 backend"},
 		{[]string{"--backend=posix", "--cgroup-parent=/tmp"}, "--cgroup-parent is only valid with the cgroupv2 backend"},
 	} {
 		path := filepath.Join(t.TempDir(), "spool")

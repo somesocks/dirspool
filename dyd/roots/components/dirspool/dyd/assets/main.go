@@ -158,7 +158,7 @@ func runWorker(args []string, stdout, stderr io.Writer) int {
 Wait for new submissions when idle unless --until-empty is set.
 
   --until-empty        Exit after draining outstanding work
-  --backend NAME       cgroupv2 (default on Linux) or posix (default on macOS)
+  --backend NAME       posix (default) or cgroupv2 (Linux only)
   --cgroup-parent DIR  Parent cgroup directory (cgroupv2 only; default: current cgroup)
   --max-tasks N        Concurrent task slots (default: logical CPU count)
   --max-cpu N          Total CPU reservation (default: logical CPU count)
@@ -173,7 +173,7 @@ Wait for new submissions when idle unless --until-empty is set.
 	flags.Usage = func() {} // Print help on stdout, and diagnostics on stderr.
 	untilEmpty := flags.Bool("until-empty", false, "")
 	var config backend.Config
-	flags.StringVar(&config.Name, "backend", backend.DefaultName(), "")
+	flags.StringVar(&config.Name, "backend", backend.POSIXName, "")
 	flags.StringVar(&config.CgroupParent, "cgroup-parent", "", "")
 	limits := resources.Limits{}
 	cpus := runtime.NumCPU()

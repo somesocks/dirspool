@@ -55,7 +55,7 @@ mkdir -p "$bad/.dirspool"
 printf '%s\n' 'original metadata' > "$bad/.dirspool/status.json"
 mv "$bad" "$spool/inbox/reserved"
 
-dirspool run "$spool" --backend=posix --until-empty || fail 'worker did not exit successfully'
+dirspool run "$spool" --until-empty || fail 'worker did not exit successfully'
 
 id="$stamp-example"
 job="$spool/processing/$id"
@@ -77,6 +77,7 @@ grep -Fxq 'original metadata' "$1/project/.dirspool/status.json" || fail 'reject
 set -- "$job/.dirspool/tasks/"*
 [ "$#" -eq 1 ] && [ -d "$1" ] || fail 'expected exactly one task'
 attempt="$1/attempts/0001"
+grep -Eq '"backend"[[:space:]]*:[[:space:]]*"posix"' "$attempt/intent.json" || fail 'expected the POSIX backend by default'
 grep -Fxq 'stdout from example' "$attempt/stdout.log" || fail 'expected stdout in attempt log'
 grep -Fxq 'stderr from example' "$attempt/stderr.log" || fail 'expected stderr in attempt log'
 grep -Fxq 'work from example' "$1/work/output.txt" || fail 'expected output in task work directory'

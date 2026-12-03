@@ -15,7 +15,7 @@ With `--until-empty`, the worker exits successfully once no nonterminal work rem
 ```sh
 dirspool run ./spool
 dirspool run ./spool --until-empty --max-tasks 8 --max-cpu 8 --max-memory 28GiB
-dirspool run ./spool --cgroup-parent /path/to/cgroup # Linux
+dirspool run ./spool --backend=cgroupv2 --cgroup-parent /path/to/cgroup # Linux
 dirspool run ./spool --backend=posix # accounting only
 dirspool validate ./project
 dirspool status ./spool
@@ -23,7 +23,7 @@ dirspool cancel ./spool JOB_ID
 dirspool retry ./spool JOB_ID
 ```
 
-The default backend is cgroup v2 on Linux and POSIX on macOS. Worker CPU and task-slot limits default to the logical CPUs available to the worker. The memory budget defaults to 80% of detected physical RAM, not a container quota. CLI flags override these worker limits; validate and report the effective limits at startup. Job defaults are one CPU and 1 GiB per task, no extra job-wide caps, no retries, zero retry delay, and unlimited runtime.
+POSIX is the default backend on Linux and macOS. It accounts for reservations without enforcing them. On Linux, select `--backend=cgroupv2` explicitly to enforce CPU and memory limits. Worker CPU and task-slot limits default to the logical CPUs available to the worker. The memory budget defaults to 80% of detected physical RAM, not a container quota. CLI flags override these worker limits; validate and report the effective limits at startup. Job defaults are one CPU and 1 GiB per task, no extra job-wide caps, no retries, zero retry delay, and unlimited runtime.
 
 `dirspool validate PROJECT` checks a project directory before submission using the same project and `job.yaml` rules as intake, including job resource caps. On success it reports the resolved task count, including matrix filters. It does not modify the project, execute its command, or check a specific worker’s capacity or spool collisions.
 
@@ -143,7 +143,7 @@ Only one worker may run a spool at a time. A second worker must fail before init
 
 ## 8. Execution backends
 
-Backend selection is worker-level: `--backend=posix` or `--backend=cgroupv2`. If the selected backend cannot launch jobs, including when selected by default, recover any verifiable existing workloads and fail startup before intake. Never silently use a different backend.
+Backend selection is worker-level: `--backend=posix` (the default) or `--backend=cgroupv2` (Linux only). `--cgroup-parent` requires `--backend=cgroupv2`. If the selected backend cannot launch jobs, recover any verifiable existing workloads and fail startup before intake. Never silently use a different backend.
 
 ### POSIX (Linux/macOS)
 
@@ -189,7 +189,7 @@ Persist `intent.json` with the unique execution identity before launch. Write `r
 
 For cgroup v2, write the intent before creating the attempt cgroup. Persist the actual cgroup identity in `cgroup.json` before launching any command. The identity binds the execution ID to the current Linux boot and the kernel handle of the directory. An intent written under this protocol with no binding means no command launched and does not authorize acting on the planned path.
 
-An abrupt crash does not stop cgroup workloads immediately. On restart, run a recovery pass under the spool lock before intake or admission. Reclaim an unfinished cgroup only when its saved identity matches under the original cgroup parent. Confirm the workload stopped, record an `interrupted` result without guessing an exit status, then apply the normal retry policy. Leave an attempt blocked when its identity or cleanup cannot be verified; this includes unfinished POSIX attempts and older path-only cgroup intents. Never signal an unverified PID or cgroup. Continue recovering other verifiable workloads even after encountering a blocker; if any remain, exit nonzero without accepting submissions or starting attempts.
+An abrupt crash does not stop cgroup workloads immediately. On restart, run a recovery pass under the spool lock before intake or admission. To reclaim an unfinished cgroup, restart with `--backend=cgroupv2` and the original cgroup parent. Reclaim it only when its saved identity matches. Confirm the workload stopped, record an `interrupted` result without guessing an exit status, then apply the normal retry policy. Leave an attempt blocked when its identity or cleanup cannot be verified; this includes unfinished POSIX attempts and older path-only cgroup intents. Never signal an unverified PID or cgroup. Continue recovering other verifiable workloads even after encountering a blocker; if any remain, exit nonzero without accepting submissions or starting attempts.
 
 The no-replace atomic rename into `outbox/<id>/` is the completion commit. An entry must be complete when it becomes visible. For accepted jobs the `project` link points to `../../processing/<id>`; for rejections `project/` contains the original submission.
 
@@ -197,7 +197,7 @@ If interrupted before publication, finish the outstanding commit on restart with
 
 ## 11. Acceptance tests
 
-- A minimal job runs from a fresh spool when the platform's default backend is available; no service installation required.
+- A minimal job runs from a fresh spool with the default backend on Linux and macOS, without configuring cgroups or installing a service.
 - Preflight is read-only and agrees with intake on project validity and resolved task count. A worker can still reject a valid project that exceeds its effective limits.
 - A continuous worker started on an empty spool handles successive submissions after going idle, holds the lock while waiting, and honors shutdown. `--until-empty` exits when the spool is drained.
 - Status reports inbox submissions, unfinished work, and committed outcomes without changing the spool or interfering with a running worker. A finished attempt without an outbox entry is not reported as a completed job.

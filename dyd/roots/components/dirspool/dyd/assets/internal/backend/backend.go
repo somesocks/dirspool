@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"time"
 
 	"dirspool/internal/resources"
@@ -17,13 +16,6 @@ const (
 	POSIXName    = "posix"
 	CgroupV2Name = "cgroupv2"
 )
-
-func DefaultName() string {
-	if runtime.GOOS == "linux" {
-		return CgroupV2Name
-	}
-	return POSIXName
-}
 
 // Identity describes the workload address reserved by the durable intent.
 // A cgroup path is diagnostic, not authority to kill by path after a restart.

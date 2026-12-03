@@ -47,7 +47,7 @@ trap cleanup 0
 run() {
     spool_arg=$1
     shift
-    set -- "$spool_arg" --until-empty --max-tasks=1 --max-cpu=1 --max-memory=64MiB "$@"
+    set -- "$spool_arg" --until-empty --backend=cgroupv2 --max-tasks=1 --max-cpu=1 --max-memory=64MiB "$@"
     if [ -n "$parent" ]; then
         set -- "$@" --cgroup-parent "$parent"
     fi
@@ -124,6 +124,16 @@ group=$(awk '1' "$task/work/previous-cgroup")
 crash_worker
 grep -Fxq 'populated 1' "$group/cgroup.events" || fail 'expected an orphaned workload after worker death'
 [ ! -e "$attempt/result.json" ] || fail 'crashed worker wrote a result'
+
+# Restarting without --backend=cgroupv2 must not adopt or retry the orphan.
+if "$bin" run "$spool" --until-empty > "$spool/default.log" 2>&1; then
+    fail 'the default backend did not block on a cgroup orphan'
+fi
+grep -Fq 'restart with the cgroupv2 backend and the original cgroup parent' "$spool/default.log" || fail 'missing restart diagnostic'
+grep -Fxq 'populated 1' "$group/cgroup.events" || fail 'the default backend stopped the cgroup workload'
+[ ! -e "$attempt/result.json" ] || fail 'the default backend wrote a result for the orphan'
+[ ! -e "$task/attempts/0002" ] || fail 'the default backend retried the orphan'
+
 if ! (run "$spool") > "$spool/restart.log" 2>&1; then
     grep . "$spool/restart.log" >&2
     fail 'restart did not recover and retry the orphaned attempt'

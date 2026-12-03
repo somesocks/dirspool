@@ -39,8 +39,7 @@ if [ "$(uname -s)" != Linux ]; then
 fi
 grep -Fq 'not a cgroup v2 filesystem' "$root/invalid.log" || fail 'missing invalid filesystem diagnostic'
 
-# Exercise the Linux default without an explicit --backend flag.
-set -- --until-empty --max-tasks=1 --max-cpu=1 --max-memory=64MiB
+set -- --until-empty --backend=cgroupv2 --max-tasks=1 --max-cpu=1 --max-memory=64MiB
 if [ -n "$parent" ]; then
     set -- "$@" --cgroup-parent "$parent"
 fi
