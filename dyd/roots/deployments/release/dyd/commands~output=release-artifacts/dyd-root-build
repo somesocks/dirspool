@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+
+assets="$DYD_BUILD/dyd/assets"
+deps="$DYD_STEM/dyd/dependencies"
+version=$(cat "$deps/dirspool-linux-amd64/dyd/traits/version")
+if [ -z "$version" ]; then
+    printf 'release version is empty\n' >&2
+    exit 1
+fi
+mkdir -p "$assets" "$DYD_BUILD/dyd/traits"
+cp "$deps/dirspool-linux-amd64/dyd/traits/version" "$DYD_BUILD/dyd/traits/version"
+
+set --
+for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do
+    dep="$deps/dirspool-$target"
+    target_version=$(cat "$dep/dyd/traits/version")
+    if [ "$target_version" != "$version" ]; then
+        printf 'release version mismatch for %s\n' "$target" >&2
+        exit 1
+    fi
+    name="dirspool-$version-$target"
+    cp "$dep/dyd/commands/dyd-stem-run" "$assets/$name"
+    set -- "$@" "$name"
+done
+
+cd "$assets"
+if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$@" > SHA256SUMS
+else
+    shasum -a 256 "$@" > SHA256SUMS
+fi

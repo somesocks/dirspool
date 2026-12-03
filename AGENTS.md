@@ -12,6 +12,7 @@ The garden has tool and library roots, a component root, and independent end-to-
 | `dyd/roots/libraries/dirspool-job-schema` | Dhall source for the `job.yaml` input shape. The Go codec is generated at build time and used by both Go build variants; don't check it in. |
 | `dyd/roots/components/dirspool` | The single Go module lives in `dyd/assets/`. The `output=build` variant produces the CLI; `output=tests` produces host-native Go test runners. |
 | `dyd/roots/tests/dirspool-*` | One end-to-end scenario per root, with the test script at `dyd/assets/test`. Each depends on the host CLI build; do not use `go run`. Use a separate temporary spool for each execution test. |
+| `dyd/roots/deployments/release` | Collects the four target CLI builds and their checksums. |
 
 Keep the CLI, job definitions, spool state, scheduler, and execution backends in the same Go module. Use Go packages under `dyd/assets/internal/` for code boundaries; add Dryad roots only for independently built artifacts.
 
@@ -21,6 +22,8 @@ Use the `dev` scope under `dyd/shed/scopes/dev/`:
 
 - `dryad run build --scope=dev` builds the host CLI.
 - `dryad run test --scope=dev` runs Go tests and discovers all `dyd/roots/tests/dirspool-*` end-to-end roots.
+
+Use `dryad run build --scope=release` to assemble release artifacts locally. The CLI's `dyd/traits/version` is the release version; keep the build independent of Git tags and publishing.
 
 The pinned Dhall binary supports Linux amd64 and macOS amd64/arm64 build hosts. Linux arm64 is a cross-build target.
 

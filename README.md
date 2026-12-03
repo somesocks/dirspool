@@ -24,7 +24,7 @@ The dev suite runs Go tests and all end-to-end roots under `dyd/roots/tests/dirs
 
 | Root | Scenario |
 | --- | --- |
-| `dirspool-cli-smoke` | Help output and invalid arguments. |
+| `dirspool-cli-smoke` | Help, embedded version, and invalid arguments. |
 | `dirspool-posix-job` | Atomic submission, birth-time IDs, task records, and outbox publication for success and rejection. |
 | `dirspool-posix-restart` | SIGTERM interrupts the active attempt; restart leaves its completion alone and runs the queued job. |
 | `dirspool-scheduling` | A later job fits while an older job waits; a request above the budget is rejected without running. |
@@ -50,6 +50,14 @@ dryad sprout run ./dyd/sprouts/tests/dirspool-posix-restart --scope=none
 The cgroup v2 and cgroup recovery tests skip their kernel exercises if the default cgroup parent cannot support them. To require the kernel exercise, pass a parent explicitly, for example `dryad sprout run --scope=none ./dyd/sprouts/tests/dirspool-cgroup-recovery -- /path/to/cgroup`.
 
 To change the `job.yaml` input shape, edit [`job.dhall`](dyd/roots/libraries/dirspool-job-schema/dyd/assets/job.dhall). Dryad generates the Go codec when building the CLI or tests. The built CLI does not need Dhall.
+
+## Build release artifacts
+
+```sh
+dryad run build --scope=release
+```
+
+The release build collects the Linux and macOS binaries for amd64 and arm64 as `dirspool-<version>-<os>-<arch>`, with a `SHA256SUMS` file. Find them under `dyd/sprouts/deployments/release/dyd/dependencies/stem~output=release-artifacts/dyd/assets/`. The version comes from the [Dirspool version trait](dyd/roots/components/dirspool/dyd/traits/version) and is embedded in each binary (`dirspool --version`). The build does not tag or publish anything.
 
 ## Run a job
 

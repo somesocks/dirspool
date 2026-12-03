@@ -17,9 +17,12 @@ import (
 	"dirspool/internal/spool"
 )
 
+// Set by the Dryad build from the component's version trait.
+var version = "dev"
+
 const usage = `Dirspool - a filesystem-native local compute spooler
 
-Usage: dirspool [--help]
+Usage: dirspool [--help | --version]
        dirspool run SPOOL [OPTIONS]
        dirspool validate PROJECT
        dirspool status SPOOL
@@ -28,6 +31,7 @@ Usage: dirspool [--help]
 
 Options:
   -h, --help  Show this help.
+  --version   Show the build version.
 `
 
 func main() {
@@ -37,6 +41,10 @@ func main() {
 func run(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 || len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		fmt.Fprint(stdout, usage)
+		return 0
+	}
+	if len(args) == 1 && args[0] == "--version" {
+		fmt.Fprintf(stdout, "dirspool %s\n", version)
 		return 0
 	}
 

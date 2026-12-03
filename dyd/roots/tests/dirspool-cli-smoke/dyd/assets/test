@@ -7,6 +7,13 @@ case "$help" in
     *) printf 'missing usage in --help output: %s\n' "$help" >&2; exit 1 ;;
 esac
 
+expected=$(cat "$DYD_STEM/dyd/dependencies/dirspool/dyd/traits/version")
+version=$(dirspool --version)
+if [ -z "$expected" ] || [ "$version" != "dirspool $expected" ]; then
+    printf 'unexpected --version output: %s (expected dirspool %s)\n' "$version" "$expected" >&2
+    exit 1
+fi
+
 status=0
 output=$(dirspool --unknown 2>&1) || status=$?
 if [ "$status" -ne 2 ]; then

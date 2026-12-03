@@ -3,15 +3,18 @@ set -eu
 
 GOARCH=$(cat "$DYD_STEM/dyd/traits/arch")
 GOOS=$(cat "$DYD_STEM/dyd/traits/os")
+version=$(cat "$DYD_STEM/dyd/traits/version")
 export GOARCH GOOS CGO_ENABLED=0 GOWORK=off
 
 work="$DYD_BUILD/work"
-mkdir -p "$DYD_BUILD/dyd/commands" "$work/internal/job/jobschema"
+mkdir -p "$DYD_BUILD/dyd/commands" "$DYD_BUILD/dyd/traits" "$work/internal/job/jobschema"
+cp "$DYD_STEM/dyd/traits/version" "$DYD_BUILD/dyd/traits/version"
 cp -R "$DYD_STEM/dyd/assets/." "$work/"
 cp "$DYD_STEM/dyd/dependencies/job-schema/dyd/assets/jobschema/job.go" "$work/internal/job/jobschema/"
 
 cd "$work"
-go build -mod=readonly -trimpath -buildvcs=false -o "$DYD_BUILD/dyd/commands/dyd-stem-run" .
+go build -mod=readonly -trimpath -buildvcs=false -ldflags "-X main.version=$version" \
+    -o "$DYD_BUILD/dyd/commands/dyd-stem-run" .
 cd "$DYD_BUILD"
 chmod -R u+w "$work"
 rm -r "$work"
