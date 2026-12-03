@@ -51,22 +51,6 @@ The cgroup v2 and cgroup recovery tests skip their kernel exercises if the defau
 
 To change the `job.yaml` input shape, edit [`job.dhall`](dyd/roots/libraries/dirspool-job-schema/dyd/assets/job.dhall). Dryad generates the Go codec when building the CLI or tests. The built CLI does not need Dhall.
 
-## Build release artifacts
-
-```sh
-dryad run build --scope=release
-```
-
-The release build collects the Linux and macOS binaries for amd64 and arm64 as `dirspool-<os>-<arch>`, with a `SHA256SUMS` file. Find them under `dyd/sprouts/deployments/release/dyd/dependencies/stem~output=release-artifacts/dyd/assets/`. The version comes from the [Dirspool version trait](dyd/roots/components/dirspool/dyd/traits/version) and is embedded in each binary (`dirspool --version`). The build does not tag or publish anything.
-
-To publish the Git tag separately:
-
-```sh
-dryad run publish-release-tag --scope=release
-```
-
-This creates `release-<version>` at `HEAD` if the tag does not already exist. It reuses any existing local tag without moving it, and pushes the tag to `origin` by default. To choose another remote, append `-- REMOTE`. This command does not upload the release binaries.
-
 ## Run a job
 
 With the CLI on `PATH`, start from a fresh spool:
