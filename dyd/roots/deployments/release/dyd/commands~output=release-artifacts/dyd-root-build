@@ -19,7 +19,7 @@ for target in darwin-amd64 darwin-arm64 linux-amd64 linux-arm64; do
         printf 'release version mismatch for %s\n' "$target" >&2
         exit 1
     fi
-    name="dirspool-$version-$target"
+    name="dirspool-$target"
     cp "$dep/dyd/commands/dyd-stem-run" "$assets/$name"
     set -- "$@" "$name"
 done
