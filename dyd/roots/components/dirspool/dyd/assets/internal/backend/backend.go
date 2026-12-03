@@ -58,6 +58,21 @@ type Request struct {
 	Env            []string
 	Timeout        time.Duration // Measured from command launch; zero is unlimited.
 	Stdout, Stderr *os.File
+	BindCgroup     func(CgroupBinding) error // Must commit the binding before launch.
+}
+
+// CgroupBinding records the identity of a created cgroup, not just its name.
+// A kernel handle is compared on the open directory used for cleanup.
+type CgroupBinding struct {
+	ExecutionID string `json:"execution_id"`
+	BootID      string `json:"boot_id"`
+	HandleType  int32  `json:"handle_type"`
+	Handle      []byte `json:"handle"`
+}
+
+type CgroupRecovery interface {
+	Recover(context.Context, Identity, CgroupBinding) (Outcome, error)
+	RemoveEmpty(Identity, CgroupBinding) error // Only after the result is durable; never signals.
 }
 
 type Outcome struct {
@@ -99,20 +114,19 @@ func (c Config) Validate() error {
 
 type ManagedRunner interface {
 	Runner
+	CheckLaunch(context.Context) error
 	Close() error
 }
 
-// Open verifies that the selected backend can run before the spool is opened.
-func (c Config) Open(ctx context.Context) (ManagedRunner, error) {
-	if err := c.Validate(); err != nil {
-		return nil, err
-	}
-	if c.Name == POSIXName {
+// Open initializes the backend without launching anything. Launch readiness
+// must not prevent recovery of workloads already running in the backend.
+func Open(c Config) (ManagedRunner, error) {
+	switch c.Name {
+	case POSIXName:
 		return POSIX{}, nil
+	case CgroupV2Name:
+		return openCgroupV2(c.CgroupParent)
+	default:
+		return nil, fmt.Errorf("unknown backend %q", c.Name)
 	}
-	b, err := openCgroupV2(ctx, c.CgroupParent)
-	if err != nil {
-		return nil, fmt.Errorf("cgroupv2 startup: %w", err)
-	}
-	return b, nil
 }

@@ -51,7 +51,7 @@ func TestRestartFinishesJobPublication(t *testing.T) {
 				if err := os.Remove(filepath.Join(p.meta, "status.json")); err != nil {
 					t.Fatal(err)
 				}
-				j.transition("running", next)
+				j.transition("running", next.status)
 				if err := w.stagePublication(j.snapshot()); err != nil {
 					t.Fatal(err)
 				}

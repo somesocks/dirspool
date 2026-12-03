@@ -26,9 +26,12 @@ const (
 	cpuPeriodUS = 100_000
 )
 
-type cgroupV2 struct{ parent *os.File }
+type cgroupV2 struct {
+	parent *os.File
+	bootID string
+}
 
-func openCgroupV2(ctx context.Context, parent string) (*cgroupV2, error) {
+func openCgroupV2(parent string) (_ ManagedRunner, err error) {
 	if parent == "" {
 		data, err := os.ReadFile("/proc/self/cgroup")
 		if err != nil {
@@ -39,7 +42,7 @@ func openCgroupV2(ctx context.Context, parent string) (*cgroupV2, error) {
 			return nil, err
 		}
 	}
-	parent, err := filepath.Abs(parent)
+	parent, err = filepath.Abs(parent)
 	if err != nil {
 		return nil, err
 	}
@@ -51,11 +54,28 @@ func openCgroupV2(ctx context.Context, parent string) (*cgroupV2, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open cgroup parent %q: %w", parent, err)
 	}
-	b := &cgroupV2{parent: os.NewFile(uintptr(fd), parent)}
-	if err := b.probe(ctx); err != nil {
-		return nil, fmt.Errorf("parent %q: %w", parent, errors.Join(err, b.Close()))
+	dir := os.NewFile(uintptr(fd), parent)
+	defer func() {
+		if err != nil {
+			err = fmt.Errorf("parent %q: %w", parent, errors.Join(err, dir.Close()))
+		}
+	}()
+	var stat unix.Statfs_t
+	if err := unix.Fstatfs(fd, &stat); err != nil {
+		return nil, fmt.Errorf("check filesystem type: %w", err)
 	}
-	return b, nil
+	if stat.Type != unix.CGROUP2_SUPER_MAGIC {
+		return nil, errors.New("not a cgroup v2 filesystem")
+	}
+	data, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return nil, fmt.Errorf("read Linux boot ID: %w", err)
+	}
+	bootID := strings.TrimSpace(string(data))
+	if bootID == "" {
+		return nil, errors.New("empty Linux boot ID")
+	}
+	return &cgroupV2{parent: dir, bootID: bootID}, nil
 }
 
 func currentCgroup(proc string) (string, error) {
@@ -77,14 +97,17 @@ func (b *cgroupV2) Identity(id string) Identity {
 	return identity
 }
 
-func (b *cgroupV2) probe(ctx context.Context) error {
-	var stat unix.Statfs_t
-	if err := unix.Fstatfs(int(b.parent.Fd()), &stat); err != nil {
-		return fmt.Errorf("check filesystem type: %w", err)
+func (b *cgroupV2) CheckLaunch(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if stat.Type != unix.CGROUP2_SUPER_MAGIC {
-		return errors.New("not a cgroup v2 filesystem")
+	if err := b.probeLaunch(ctx); err != nil {
+		return fmt.Errorf("parent %q: %w", b.parent.Name(), err)
 	}
+	return nil
+}
+
+func (b *cgroupV2) probeLaunch(ctx context.Context) error {
 	controllers, err := readControl(b.parent, "cgroup.subtree_control")
 	if err != nil {
 		return fmt.Errorf("read cgroup.subtree_control: %w", err)
@@ -96,12 +119,18 @@ func (b *cgroupV2) probe(ctx context.Context) error {
 		}
 	}
 
-	// Exercise limit writes, atomic placement and cleanup before touching the
-	// spool. A writable directory alone does not establish those capabilities.
+	// Exercise limit writes, identity capture, atomic placement and cleanup
+	// before admitting work.
+	id := rand.Text()
+	var binding CgroupBinding
 	out, err := b.Run(ctx, Request{
-		ExecutionID: rand.Text(), Resources: resources.Request{CPU: 1, Memory: 64 << 20},
+		ExecutionID: id, Resources: resources.Request{CPU: 1, Memory: 64 << 20},
 		Command: []string{"/bin/true"}, Timeout: cleanupTimeout,
+		BindCgroup: func(c CgroupBinding) error { binding = c; return nil },
 	})
+	if err == nil && binding.ExecutionID != "" {
+		err = b.RemoveEmpty(b.Identity(id), binding)
+	}
 	if err != nil {
 		return fmt.Errorf("probe cleanup: %w", err)
 	}
@@ -127,6 +156,9 @@ func (b *cgroupV2) Run(ctx context.Context, req Request) (Outcome, error) {
 	if req.ExecutionID == "" || !filepath.IsLocal(req.ExecutionID) || filepath.Base(req.ExecutionID) != req.ExecutionID {
 		return launchFailure(errors.New("invalid cgroup execution identity")), nil
 	}
+	if req.BindCgroup == nil {
+		return Outcome{}, errors.New("missing cgroup binding recorder")
+	}
 	name := cgroupName(req.ExecutionID)
 	if err := unix.Mkdirat(int(b.parent.Fd()), name, 0755); err != nil {
 		return launchFailure(fmt.Errorf("create attempt cgroup: %w", err)), nil
@@ -142,75 +174,82 @@ func (b *cgroupV2) Run(ctx context.Context, req Request) (Outcome, error) {
 	defer dir.Close()
 
 	var out Outcome
-	var entryErr error
-	var entryDone <-chan error
 	if err := configureCgroup(dir, req.Resources); err != nil {
 		out = launchFailure(err)
 	} else if ctx.Err() != nil {
 		out.Reason = stopReason(ctx)
-	} else if err := startInCgroup(cmd, dir); err != nil {
-		out = launchFailure(fmt.Errorf("launch in attempt cgroup: %w", err))
+	} else if binding, err := b.captureBinding(dir, req.ExecutionID); err != nil {
+		out = launchFailure(err)
 	} else {
-		var timeout <-chan time.Time
-		if req.Timeout > 0 {
-			timer := time.NewTimer(req.Timeout)
-			defer timer.Stop()
-			timeout = timer.C
+		if err := req.BindCgroup(binding); err != nil {
+			// The record might already be visible (e.g. if the directory
+			// sync failed). Leave its cgroup intact, but never launch.
+			return Outcome{}, fmt.Errorf("record cgroup binding: %w", err)
 		}
-		entryDone = waitAsync(cmd)
-		select {
-		case entryErr = <-entryDone:
-			entryDone = nil
-		case <-ctx.Done():
-			out.Reason = stopReason(ctx)
-		case <-timeout:
-			out.Reason = "timeout"
-			out.Diagnostic = fmt.Sprintf("command exceeded timeout of %s", req.Timeout)
-		}
+		// The caller removes a bound cgroup only after saving the result.
+		return runBoundCgroup(ctx, req, cmd, dir)
+	}
+	return out, removeCgroup(b.parent, name)
+}
+
+func runBoundCgroup(ctx context.Context, req Request, cmd *exec.Cmd, dir *os.File) (Outcome, error) {
+	if ctx.Err() != nil {
+		return Outcome{Reason: stopReason(ctx)}, nil
+	}
+	if err := startInCgroup(cmd, dir); err != nil {
+		return launchFailure(fmt.Errorf("launch in attempt cgroup: %w", err)), nil
+	}
+	var out Outcome
+	var timeout <-chan time.Time
+	if req.Timeout > 0 {
+		timer := time.NewTimer(req.Timeout)
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	entryDone := waitAsync(cmd)
+	var entryErr error
+	select {
+	case entryErr = <-entryDone:
+		entryDone = nil
+	case <-ctx.Done():
+		out.Reason = stopReason(ctx)
+	case <-timeout:
+		out.Reason = "timeout"
+		out.Diagnostic = fmt.Sprintf("command exceeded timeout of %s", req.Timeout)
 	}
 
-	// No workload was admitted if Start failed. Remove the empty group
-	// directly then, including when setup failed before cgroup.kill was usable.
-	if cmd.Process != nil {
-		if err := writeControl(dir, "cgroup.kill", "1"); err != nil {
-			return Outcome{}, err
-		}
-		deadline := time.Now().Add(cleanupTimeout)
-		if entryDone != nil {
-			entryErr = waitUntil(entryDone, deadline)
-		}
-		if !exited(entryErr) {
-			return Outcome{}, fmt.Errorf("wait for cgroup entry point: %w", entryErr)
-		}
-		if err := waitCgroupEmpty(dir, deadline); err != nil {
-			return Outcome{}, err
-		}
-		recordExit(&out, cmd.ProcessState)
-		readCgroupUsage(dir, &out)
-		if err := b.removeAttemptCgroup(dir, name, deadline); err != nil {
-			// Recheck the original group via its open descriptor. Only
-			// confirmed emptiness lets a removal failure become a warning.
-			if emptyErr := waitCgroupEmpty(dir, deadline); emptyErr != nil {
-				return Outcome{}, errors.Join(err, emptyErr)
-			}
-			if out.Diagnostic != "" {
-				out.Diagnostic += "; "
-			}
-			out.Diagnostic += fmt.Sprintf("warning: left empty attempt cgroup %q: %v", b.Identity(req.ExecutionID).Cgroup, err)
-		}
-		return out, nil
+	if err := writeControl(dir, "cgroup.kill", "1"); err != nil {
+		return Outcome{}, err
 	}
-	if err := removeCgroup(b.parent, name); err != nil {
+	deadline := time.Now().Add(cleanupTimeout)
+	if entryDone != nil {
+		entryErr = waitUntil(entryDone, deadline)
+	}
+	if !exited(entryErr) {
+		return Outcome{}, fmt.Errorf("wait for cgroup entry point: %w", entryErr)
+	}
+	recordExit(&out, cmd.ProcessState)
+	if err := confirmAndPruneCgroup(dir, &out, deadline); err != nil {
 		return Outcome{}, err
 	}
 	return out, nil
 }
 
-func (b *cgroupV2) removeAttemptCgroup(dir *os.File, name string, deadline time.Time) error {
-	if err := removeChildCgroups(dir, deadline); err != nil {
+func confirmAndPruneCgroup(dir *os.File, out *Outcome, deadline time.Time) error {
+	if err := waitCgroupEmpty(dir, deadline); err != nil {
 		return err
 	}
-	return removeCgroup(b.parent, name)
+	readCgroupUsage(dir, out)
+	if err := removeChildCgroups(dir, deadline); err != nil {
+		if emptyErr := waitCgroupEmpty(dir, deadline); emptyErr != nil {
+			return errors.Join(err, emptyErr)
+		}
+		if out.Diagnostic != "" {
+			out.Diagnostic += "; "
+		}
+		out.Diagnostic += fmt.Sprintf("warning: left empty attempt cgroup %q: %v", dir.Name(), err)
+	}
+	return nil
 }
 
 func configureCgroup(dir *os.File, req resources.Request) error {

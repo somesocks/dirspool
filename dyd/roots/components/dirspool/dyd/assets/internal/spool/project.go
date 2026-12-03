@@ -71,7 +71,7 @@ func (p *project) loadManifest() error {
 	if err := ensureDir(p.meta); err != nil {
 		return err
 	}
-	switch err := readJSON(filepath.Join(p.meta, "manifest.json"), &p.definition); {
+	switch err := p.readManifest(); {
 	case errors.Is(err, os.ErrNotExist):
 		if exists, err := entryExists(p.tasks); err != nil || exists {
 			return errors.Join(errors.New("task state exists without a readable manifest"), err)
@@ -85,12 +85,18 @@ func (p *project) loadManifest() error {
 		}
 	case err != nil:
 		return err
-	default:
-		if err := p.validateManifest(); err != nil {
-			return fmt.Errorf("invalid manifest: %w", err)
-		}
 	}
 	return ensureDir(p.tasks)
+}
+
+func (p *project) readManifest() error {
+	if err := readJSON(filepath.Join(p.meta, "manifest.json"), &p.definition); err != nil {
+		return err
+	}
+	if err := p.validateManifest(); err != nil {
+		return fmt.Errorf("invalid manifest: %w", err)
+	}
+	return nil
 }
 
 func (p *project) validateManifest() error {

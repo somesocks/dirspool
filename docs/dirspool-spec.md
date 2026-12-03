@@ -139,11 +139,11 @@ Use nonpreemptive FIFO first-fit, ordered by project ID. For each job in order, 
 
 Reserve each running task's declared CPU, memory, and one slot before launch. Admission must satisfy the worker-wide limits and any job CPU, memory, and concurrency limits together. Account for declared reservations, not measured usage. Do not overcommit. Keep reservations through confirmed cleanup and durable result persistence, including on launch failure. Delayed retries hold no reservations. If a previously accepted task does not fit the current worker limits, leave it queued with a diagnostic rather than rejecting it. A one-shot drain exits nonzero if such work remains; a continuous worker stays available for other jobs.
 
-Only one worker may schedule a spool at a time. A second worker must fail without processing submissions. A worker exit or crash must not leave the spool permanently locked.
+Only one worker may run a spool at a time. A second worker must fail before initializing the execution backend or processing submissions. A worker exit or crash must not leave the spool permanently locked.
 
 ## 8. Execution backends
 
-Backend selection is worker-level: `--backend=posix` or `--backend=cgroupv2`. If the selected backend is unavailable, including when selected by default, fail startup before intake. Never silently use a different backend.
+Backend selection is worker-level: `--backend=posix` or `--backend=cgroupv2`. If the selected backend cannot launch jobs, including when selected by default, recover any verifiable existing workloads and fail startup before intake. Never silently use a different backend.
 
 ### POSIX (Linux/macOS)
 
@@ -153,7 +153,7 @@ Launch the entry point in a dedicated process group. The direct entry point defi
 
 Dirspool creates and configures a cgroup for each attempt under `--cgroup-parent`, or under the worker's current cgroup when omitted. The parent must support creating and launching into child cgroups with both CPU and memory controls. Dirspool does not reconfigure the parent. The command starts inside its cgroup with limits derived from the task request. CPU usage above quota is throttled; hitting the page-rounded memory limit can lead to OOM. No separate swap limit is set. Worker and job caps still govern admission, and limits imposed by ancestor cgroups still apply.
 
-When the entry point exits, or on timeout, cancellation, or shutdown, kill remaining processes in the cgroup subtree and confirm the whole subtree is empty before committing a result. Remove child cgroups and the attempt cgroup without crossing any mounts. If a directory cannot be removed but the original subtree is confirmed empty, record a warning with the result. If emptiness cannot be confirmed, block the attempt. A new POSIX process group or session does not exempt a descendant from cgroup cleanup. Do not treat this backend as a security sandbox.
+When the entry point exits, or on timeout, cancellation, or shutdown, kill remaining processes in the cgroup subtree and confirm the whole subtree is empty before committing a result. Remove child cgroups and the attempt cgroup without crossing any mounts. Remove the attempt cgroup only after the result is durable. If a directory cannot be removed but the original subtree is confirmed empty, report a warning without invalidating the result. If emptiness cannot be confirmed, block the attempt. A new POSIX process group or session does not exempt a descendant from cgroup cleanup. Do not treat this backend as a security sandbox.
 
 ## 9. Lifecycle, retries and control
 
@@ -185,7 +185,11 @@ Manual retry requires no running worker. The new submission goes through normal 
 
 The resolved manifest and attempt history are durable records. Task status and unfinished job status are projections. Metadata updates must not expose partially written records. Atomic visibility alone is not a power-loss guarantee.
 
-Persist `intent.json` with the unique execution identity before launch. Write `result.json` only after cleanup, with the variant, attempt number, timestamps, exit code or signal, termination reason, and available CPU time and peak memory. Omit unsupported metrics. An intent without a result does not prove that the workload stopped. Mark the task `blocked`, exit nonzero, and do not relaunch the task or act on an unverified PID or cgroup path. A cgroup v2 intent records the assigned cgroup for diagnostics but does not authorize reclaiming it on restart. No exactly-once guarantee for arbitrary scripts.
+Persist `intent.json` with the unique execution identity before launch. Write `result.json` only after confirming the workload stopped, with the variant, attempt number, timestamps, termination reason, and any known exit code, signal, CPU time, and peak memory. No exactly-once guarantee for arbitrary scripts.
+
+For cgroup v2, write the intent before creating the attempt cgroup. Persist the actual cgroup identity in `cgroup.json` before launching any command. The identity binds the execution ID to the current Linux boot and the kernel handle of the directory. An intent written under this protocol with no binding means no command launched and does not authorize acting on the planned path.
+
+An abrupt crash does not stop cgroup workloads immediately. On restart, run a recovery pass under the spool lock before intake or admission. Reclaim an unfinished cgroup only when its saved identity matches under the original cgroup parent. Confirm the workload stopped, record an `interrupted` result without guessing an exit status, then apply the normal retry policy. Leave an attempt blocked when its identity or cleanup cannot be verified; this includes unfinished POSIX attempts and older path-only cgroup intents. Never signal an unverified PID or cgroup. Continue recovering other verifiable workloads even after encountering a blocker; if any remain, exit nonzero without accepting submissions or starting attempts.
 
 The no-replace atomic rename into `outbox/<id>/` is the completion commit. An entry must be complete when it becomes visible. For accepted jobs the `project` link points to `../../processing/<id>`; for rejections `project/` contains the original submission.
 
@@ -209,5 +213,6 @@ If interrupted before publication, finish the outstanding commit on restart with
 - Cancellation works while a job is running or while the worker is stopped. Cancelled tasks do not launch or retry, finished results are preserved, and other jobs can still drain.
 - Direct child exit cleans up remaining workload; reservation release occurs only after cleanup.
 - Linux cgroup v2 enforces task limits from command launch and cleans up descendants even after they start a new POSIX session. An unusable backend fails startup without falling back.
+- After a hard crash, cgroup recovery records the interruption and confirms cleanup before retry. A replacement at the same path stays untouched and blocks admission, but other verifiable workloads are recovered.
 - POSIX targets Linux and macOS. Duplicate workers are rejected, and abrupt worker termination with unverifiable cleanup blocks the affected task rather than signalling an unverified process or rerunning the attempt.
 - SIGINT/SIGTERM cleanly stop scheduling and terminate workloads; queued work resumes on restart.

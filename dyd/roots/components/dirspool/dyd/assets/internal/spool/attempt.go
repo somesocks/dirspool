@@ -20,13 +20,18 @@ import (
 	"dirspool/internal/task"
 )
 
-const firstAttempt = 1
+const (
+	firstAttempt      = 1
+	cgroupProtocolV1  = 1
+	cgroupBindingFile = "cgroup.json"
+)
 
 type intent struct {
 	ExecutionID string `json:"execution_id"`
 	backend.Identity
-	Attempt   int       `json:"attempt"`
-	StartedAt time.Time `json:"started_at"`
+	Attempt        int       `json:"attempt"`
+	StartedAt      time.Time `json:"started_at"`
+	CgroupProtocol int       `json:"cgroup_protocol,omitempty"`
 }
 
 type result struct {
@@ -70,99 +75,124 @@ func (t taskInstance) waitingStatus() status {
 	return status{State: "queued"}
 }
 
-// Read the actual ordered history, not the status projection. Mutate t to
-// identify the next eligible attempt if the task still has work to do.
-func (t *taskInstance) recoverStatus() (status, error) {
-	if err := ensureDir(t.task); err != nil {
-		return status{}, err
+// Inspect the ordered history, not the status projection. Set t to the
+// unfinished attempt, next eligible attempt, or last terminal attempt.
+// This does not resolve an unfinished intent; only startup recovery may do so.
+func (t *taskInstance) inspectAttempts(ctx context.Context, onSettled func(taskInstance, intent) error) (status, *intent, error) {
+	plan := t.attemptNumber(firstAttempt, time.Time{})
+	next := plan.waitingStatus()
+	for _, dir := range []string{t.task, t.attempts} {
+		if exists, err := existingDir(dir); err != nil {
+			return status{}, nil, err
+		} else if !exists {
+			*t = plan
+			return next, nil, nil
+		}
 	}
 	entries, err := os.ReadDir(t.attempts)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return status{}, err
+	if err != nil {
+		return status{}, nil, err
 	}
 	numbers := make([]int, 0, len(entries))
 	for _, entry := range entries {
 		n, err := strconv.Atoi(entry.Name())
 		if err != nil || n < firstAttempt || entry.Name() != fmt.Sprintf("%04d", n) || !entry.IsDir() {
-			return status{}, fmt.Errorf("invalid attempt directory %q", entry.Name())
+			return status{}, nil, fmt.Errorf("invalid attempt directory %q", entry.Name())
 		}
 		numbers = append(numbers, n)
 	}
 	slices.Sort(numbers)
 
-	plan := t.attemptNumber(firstAttempt, time.Time{})
-	next := plan.waitingStatus()
 	for i, n := range numbers {
+		if err := ctx.Err(); err != nil {
+			return status{}, nil, err
+		}
 		if n != plan.number || (next.State != "queued" && next.State != "retry-wait") {
-			return status{}, fmt.Errorf("unexpected attempt %04d after %s", n, next.State)
+			return status{}, nil, fmt.Errorf("unexpected attempt %04d after %s", n, next.State)
 		}
-		recorded, err := plan.readAttempt()
+		started, completed, err := plan.readAttempt()
 		if err != nil {
-			return status{}, fmt.Errorf("attempt %04d: %w", n, err)
+			return status{}, nil, fmt.Errorf("attempt %04d: %w", n, err)
 		}
-		if recorded.State == "" {
-			// Directory creation may have happened just before a clean stop
-			// or crash. Without intent and logs the attempt never started.
+		if completed == nil {
 			if i != len(numbers)-1 {
-				return status{}, fmt.Errorf("attempt %04d has no record before later attempts", n)
+				return status{}, nil, fmt.Errorf("attempt %04d has no result before later attempts", n)
 			}
-			break
+			*t = plan
+			if started.ExecutionID != "" {
+				return started.unverifiedStatus(), &started, nil
+			}
+			// Directory creation may precede the intent. With no record,
+			// leave this attempt eligible exactly as before.
+			return next, nil, nil
 		}
-		next = recorded
+		if onSettled != nil {
+			if err := onSettled(plan, started); err != nil {
+				return status{}, nil, fmt.Errorf("attempt %04d: %w", n, err)
+			}
+		}
+		next = completed.taskStatus()
 		if next.State == "retry-wait" {
 			plan = plan.attemptNumber(n+1, next.RetryAt)
 		}
 	}
 	*t = plan
-	return next, nil
+	return next, nil, nil
 }
 
-// An empty status means the attempt never started. An intent without a
-// result is an uncertain workload, blocked rather than retried.
-func (t taskInstance) readAttempt() (status, error) {
+func (i intent) unverifiedStatus() status {
+	workload := "POSIX"
+	if i.Backend == backend.CgroupV2Name {
+		workload = fmt.Sprintf("cgroupv2 (%s)", i.Cgroup)
+	}
+	return status{State: "blocked", Message: fmt.Sprintf("interrupted attempt has no result; %s cleanup cannot be verified after restart", workload)}
+}
+
+// Read and validate records without writing anything or touching a workload.
+// A zero intent means the attempt directory was created but never used.
+func (t taskInstance) readAttempt() (intent, *result, error) {
 	var started intent
 	intentErr := readJSON(filepath.Join(t.attempt, "intent.json"), &started)
 	if intentErr != nil && !errors.Is(intentErr, os.ErrNotExist) {
-		return status{}, intentErr
+		return intent{}, nil, intentErr
 	}
 	var completed result
 	resultErr := readJSON(filepath.Join(t.attempt, "result.json"), &completed)
 	if resultErr != nil && !errors.Is(resultErr, os.ErrNotExist) {
-		return status{}, resultErr
+		return intent{}, nil, resultErr
 	}
 	if intentErr != nil {
 		if resultErr == nil {
-			return status{}, errors.New("attempt has a result without intent")
+			return intent{}, nil, errors.New("attempt has a result without intent")
 		}
-		for _, name := range []string{"stdout.log", "stderr.log"} {
+		for _, name := range []string{cgroupBindingFile, "stdout.log", "stderr.log"} {
 			exists, err := entryExists(filepath.Join(t.attempt, name))
 			if err != nil {
-				return status{}, err
+				return intent{}, nil, err
 			}
 			if exists {
-				return status{}, errors.New("attempt has logs without intent")
+				return intent{}, nil, fmt.Errorf("attempt has %s without intent", name)
 			}
 		}
-		return status{}, nil
+		return intent{}, nil, nil
 	}
 	if started.ExecutionID == "" || started.Attempt != t.number {
-		return status{}, errors.New("attempt intent has invalid execution identity or number")
+		return intent{}, nil, errors.New("attempt intent has invalid execution identity or number")
 	}
 	if err := started.Identity.Validate(started.ExecutionID); err != nil {
-		return status{}, err
+		return intent{}, nil, err
+	}
+	if started.CgroupProtocol != 0 && (started.CgroupProtocol != cgroupProtocolV1 || started.Backend != backend.CgroupV2Name) {
+		return intent{}, nil, errors.New("attempt intent has unsupported cgroup protocol")
 	}
 	if resultErr != nil {
-		workload := "POSIX"
-		if started.Backend == backend.CgroupV2Name {
-			workload = fmt.Sprintf("cgroupv2 (%s)", started.Cgroup)
-		}
-		return status{State: "blocked", Message: fmt.Sprintf("interrupted attempt has no result; %s cleanup cannot be verified after restart", workload)}, nil
+		return started, nil, nil
 	}
 	if completed.intent != started || !maps.Equal(completed.Variant, t.spec.Variant) ||
 		completed.State != attemptState(completed.Outcome) || !completed.RetryAt.Equal(completed.eligibleRetry(t.definition.Retry)) {
-		return status{}, errors.New("attempt result does not match its task, intent or retry policy")
+		return intent{}, nil, errors.New("attempt result does not match its task, intent or retry policy")
 	}
-	return completed.taskStatus(), nil
+	return started, &completed, nil
 }
 
 func (r result) eligibleRetry(policy job.RetryPolicy) time.Time {
@@ -185,7 +215,7 @@ func (t taskInstance) block(reason error) error {
 	return errors.Join(reason, t.updateStatus(status{State: "blocked", Message: reason.Error()}))
 }
 
-func (w worker) runAttempt(ctx context.Context, a prepared) (status, error) {
+func (w worker) runAttempt(ctx context.Context, a prepared) (settled, error) {
 	runAttempt := task.Series(w.executeAttempt, persistResult)
 	err, next := runAttempt(ctx, a)
 	return next, err
@@ -199,6 +229,13 @@ type prepared struct {
 type finished struct {
 	taskInstance
 	result
+	binding *backend.CgroupBinding
+}
+
+type settled struct {
+	status
+	intent
+	binding *backend.CgroupBinding
 }
 
 func (w worker) prepareAttempt(ctx context.Context, t taskInstance) (error, prepared) {
@@ -214,6 +251,9 @@ func (w worker) prepareAttempt(ctx context.Context, t taskInstance) (error, prep
 	a := prepared{taskInstance: t, intent: intent{
 		ExecutionID: id, Identity: w.runner.Identity(id), Attempt: t.number, StartedAt: now(),
 	}}
+	if _, ok := w.runner.(backend.CgroupRecovery); ok && a.Backend == backend.CgroupV2Name {
+		a.CgroupProtocol = cgroupProtocolV1
+	}
 	if err := writeJSON(filepath.Join(t.attempt, "intent.json"), a.intent); err != nil {
 		return err, prepared{}
 	}
@@ -232,11 +272,22 @@ func (w worker) executeAttempt(ctx context.Context, a prepared) (error, finished
 	if err != nil {
 		return a.block(errors.Join(err, stdOut.Close())), finished{}
 	}
-	outcome, runErr := w.runner.Run(ctx, backend.Request{
+	req := backend.Request{
 		ExecutionID: a.ExecutionID, Resources: a.request(),
 		Command: a.definition.Command, WorkDir: a.work, Env: a.environment(),
 		Timeout: a.definition.Timeout, Stdout: stdOut, Stderr: stdErr,
-	})
+	}
+	var binding *backend.CgroupBinding
+	if a.CgroupProtocol == cgroupProtocolV1 {
+		req.BindCgroup = func(c backend.CgroupBinding) error {
+			if err := writeJSON(filepath.Join(a.attempt, cgroupBindingFile), c); err != nil {
+				return err
+			}
+			binding = &c
+			return nil
+		}
+	}
+	outcome, runErr := w.runner.Run(ctx, req)
 	if runErr != nil {
 		return a.block(errors.Join(runErr, stdOut.Close(), stdErr.Close())), finished{}
 	}
@@ -245,7 +296,7 @@ func (w worker) executeAttempt(ctx context.Context, a prepared) (error, finished
 	}
 	return nil, finished{taskInstance: a.taskInstance, result: result{
 		intent: a.intent, Outcome: outcome, State: attemptState(outcome), FinishedAt: now(), Variant: a.spec.Variant,
-	}}
+	}, binding: binding}
 }
 
 func attemptState(outcome backend.Outcome) string {
@@ -258,13 +309,26 @@ func attemptState(outcome backend.Outcome) string {
 	return "failed"
 }
 
-func persistResult(_ context.Context, f finished) (error, status) {
+func persistResult(_ context.Context, f finished) (error, settled) {
 	f.RetryAt = f.eligibleRetry(f.definition.Retry)
 	next := f.taskStatus()
 	if err := writeJSON(filepath.Join(f.attempt, "result.json"), f.result); err != nil {
-		return err, status{}
+		return err, settled{}
 	}
-	return f.updateStatus(next), next
+	return f.updateStatus(next), settled{status: next, intent: f.intent, binding: f.binding}
+}
+
+func (w worker) removeSettledCgroup(t taskInstance, saved settled) {
+	if saved.binding == nil {
+		return
+	}
+	if err := w.runner.(backend.CgroupRecovery).RemoveEmpty(saved.Identity, *saved.binding); err != nil {
+		w.warnCgroup(t, saved.intent, err)
+	}
+}
+
+func (w worker) warnCgroup(t taskInstance, started intent, err error) {
+	fmt.Fprintf(w.diagnostics, "job %s task %s attempt %04d: warning: cgroup %q not removed: %v\n", t.id, t.spec.ID, started.Attempt, started.Cgroup, err)
 }
 
 func openLog(dir, name string) (*os.File, error) {

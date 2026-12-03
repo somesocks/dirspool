@@ -38,6 +38,7 @@ The dev suite runs Go tests and all end-to-end roots under `dyd/roots/tests/dirs
 | `dirspool-status` | Inspect inbox, queued and running work, and completed outcomes while the worker holds the lock. |
 | `dirspool-validate` | Check a project before submission and verify that preflight and intake agree on its task count and job caps. |
 | `dirspool-cgroupv2` | Check startup rejection, limits at launch, nested cgroup and process cleanup, timeout/retry, and cancellation on Linux. |
+| `dirspool-cgroup-recovery` | Recover orphaned workloads after a crash. A replacement cgroup is left untouched and stops admission, not recovery of other jobs. |
 
 Build and run just one scenario by naming its root and sprout:
 
@@ -46,7 +47,7 @@ dryad root build ./dyd/roots/tests/dirspool-posix-restart --scope=none
 dryad sprout run ./dyd/sprouts/tests/dirspool-posix-restart --scope=none
 ```
 
-The cgroup v2 test skips its kernel exercise if the default cgroup parent cannot support it. To require the full test against a particular parent after building the sprout, run `dryad sprout run --scope=none ./dyd/sprouts/tests/dirspool-cgroupv2 -- /path/to/cgroup`.
+The cgroup v2 and cgroup recovery tests skip their kernel exercises if the default cgroup parent cannot support them. To require the kernel exercise, pass a parent explicitly, for example `dryad sprout run --scope=none ./dyd/sprouts/tests/dirspool-cgroup-recovery -- /path/to/cgroup`.
 
 ## Run a job
 
@@ -149,9 +150,9 @@ The worker considers jobs in registered directory-name order. It admits tasks on
 dirspool run spool --cgroup-parent /sys/fs/cgroup/path/to/parent
 ```
 
-Linux selects `cgroupv2` automatically; you can also spell it out with `--backend=cgroupv2`. Without `--cgroup-parent`, Dirspool uses the worker's current cgroup. If that cgroup has no controllers enabled for children, as is typical for a login shell, pass a parent explicitly. The parent must allow Dirspool to create cgroups and have the `cpu` and `memory` controllers enabled for children. Dirspool checks that it can configure, launch into, and remove a test cgroup before opening the spool. It does not change the parent's settings or fall back to POSIX.
+Linux selects `cgroupv2` automatically; you can also spell it out with `--backend=cgroupv2`. Without `--cgroup-parent`, Dirspool uses the worker's current cgroup. If that cgroup has no controllers enabled for children, as is typical for a login shell, pass a parent explicitly. The parent must allow Dirspool to create cgroups and have the `cpu` and `memory` controllers enabled for children. Under the spool lock, Dirspool recovers old attempts before checking that it can configure, launch into, and remove a test cgroup. If that check fails, it exits without accepting submissions or starting attempts. It does not change the parent's settings or fall back to POSIX.
 
-Dirspool creates a fresh cgroup for each attempt and configures it before any job code runs. It sets a CPU bandwidth limit, not CPU affinity, and a memory limit rounded up to a page; it does not set a separate swap limit. Ancestor limits can be stricter. Once the entry point exits, or on timeout, cancellation, or shutdown, the worker kills remaining processes in the cgroup subtree, verifies the subtree is empty, and removes any child cgroups before removing the attempt cgroup. Cleanup does not cross mounts. If a cgroup directory cannot be removed but the kernel still confirms the subtree is empty, Dirspool records a warning in the attempt result and releases the reservations. Descendants that start new POSIX process groups or sessions are still covered as long as they remain in the cgroup. This is resource enforcement for trusted workloads, not a security sandbox.
+Dirspool creates a fresh cgroup for each attempt and configures it before any job code runs. It sets a CPU bandwidth limit, not CPU affinity, and a memory limit rounded up to a page; it does not set a separate swap limit. Ancestor limits can be stricter. Once the entry point exits, or on timeout, cancellation, or shutdown, the worker kills remaining processes in the cgroup subtree and verifies it is empty. It removes child cgroups without crossing mounts and removes the attempt cgroup only after saving the result. If removal fails but the workload is confirmed stopped, Dirspool reports a warning and releases the reservations. Descendants that start new POSIX process groups or sessions are still covered as long as they remain in the cgroup. This is resource enforcement for trusted workloads, not a security sandbox.
 
 ## Timeouts and automatic retries
 
@@ -194,7 +195,9 @@ This runs the whole job again, including every matrix variant. The copy omits th
 
 The worker locks the spool for its lifetime. It moves an accepted project, commits its immutable manifest, and records an attempt intent with a unique execution ID and backend before launch. For cgroup v2 this includes the attempt cgroup path. It saves the result only after workload cleanup. When all tasks are terminal, the worker atomically renames the prepared entry into `outbox/`; that rename is the completion commit, not a second job status file. If interrupted before the rename, the next worker finishes the publication using the recorded results without rerunning the command. It leaves already-published entries alone.
 
-An intent without a result is marked `blocked`. The job stays `in_progress` with no outbox entry, and the worker exits nonzero rather than retrying or trusting a recorded PID or cgroup path. A hard crash can leave workloads behind; Dirspool does not reclaim them on restart. There is not yet a command to clear a blocked attempt.
+For cgroup v2, the worker commits `cgroup.json` alongside `intent.json` before launch. It binds that execution ID to the Linux boot and the kernel handle of the actual cgroup. After a hard crash, the workload can keep running under its CPU and memory limits until a worker restarts; its wall-clock timeout is not enforced while no worker is running. On the same boot, restart with the original cgroup parent. A matching cgroup is killed and checked for emptiness before the worker records `interrupted` and applies the retry policy. The original exit status is unknown. A new-format intent without a binding means no command was launched; the worker does not touch any cgroup at that path.
+
+Startup recovery runs under the spool lock before intake or admission. An unfinished POSIX attempt, an older cgroup intent with only a path, or a cgroup whose identity or cleanup cannot be verified stays `blocked`. The worker still recovers other verifiable workloads, then exits nonzero without accepting submissions or starting attempts. There is not yet a command to clear a blocked attempt.
 
 SIGINT and SIGTERM stop admission and interrupt active attempts. POSIX process groups do not enforce resources or contain descendants that deliberately leave the group. The entry point must wait for any children whose work should count as part of the attempt.
 

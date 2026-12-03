@@ -25,12 +25,13 @@ trap cleanup 0
 
 # Ordinary directories are not cgroups. A failed backend startup never
 # processes submissions or silently falls back to POSIX.
-mkdir "$root/not-a-cgroup"
-if dirspool run "$root/not-opened" --until-empty --backend=cgroupv2 \
+mkdir -p "$root/not-a-cgroup" "$root/unusable/inbox/example"
+printf '%s\n' 'command: [true]' > "$root/unusable/inbox/example/job.yaml"
+if dirspool run "$root/unusable" --until-empty --backend=cgroupv2 \
         --cgroup-parent "$root/not-a-cgroup" > "$root/invalid.log" 2>&1; then
     fail 'backend accepted a non-cgroup directory'
 fi
-[ ! -e "$root/not-opened" ] || fail 'backend touched the spool after startup failure'
+[ -f "$root/unusable/inbox/example/job.yaml" ] || fail 'worker processed a submission despite backend startup failure'
 if [ "$(uname -s)" != Linux ]; then
     grep -Fq 'cgroup v2 is only supported on Linux' "$root/invalid.log" || fail 'missing unsupported platform diagnostic'
     printf '%s\n' 'Dirspool cgroupv2 E2E: startup rejection passed (non-Linux host)'
@@ -46,7 +47,7 @@ fi
 spool="$root/spool"
 if ! dirspool run "$spool" "$@" > "$root/probe.log" 2>&1; then
     if [ -z "$parent" ] &&
-        grep -Eq 'no unified cgroup v2 entry|not a cgroup v2 filesystem|controller not enabled for children|permission denied|read-only file system|operation not permitted|function not implemented|open cgroup entry .*cgroup\.kill.*no such file' "$root/probe.log"; then
+        grep -Eq 'no unified cgroup v2 entry|not a cgroup v2 filesystem|controller not enabled for children|permission denied|read-only file system|operation not permitted|function not implemented|operation not supported|open cgroup entry .*cgroup\.kill.*no such file' "$root/probe.log"; then
         printf '%s\n' 'Dirspool cgroupv2 E2E: startup rejection passed; kernel exercise skipped:'
         grep -F 'cgroupv2 startup:' "$root/probe.log"
         exit 0

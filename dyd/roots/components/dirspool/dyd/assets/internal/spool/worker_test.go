@@ -27,7 +27,24 @@ func (f runnerFunc) Run(ctx context.Context, req backend.Request) (backend.Outco
 }
 
 func runUntilEmpty(ctx context.Context, root string, diagnostics io.Writer, limits resources.Limits, runner backend.Runner) error {
-	return run(ctx, root, diagnostics, limits, true, runner)
+	return runWithRunner(ctx, root, diagnostics, limits, true, runner)
+}
+
+func runWithRunner(ctx context.Context, path string, diagnostics io.Writer, limits resources.Limits, untilEmpty bool, runner backend.Runner) error {
+	root, lock, err := lockSpool(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	layout, err := openLayout(root)
+	if err != nil {
+		return err
+	}
+	w := worker{layout: layout, diagnostics: diagnostics, limits: limits, runner: runner}
+	if err := w.recoverStartup(ctx); err != nil {
+		return err
+	}
+	return w.schedule(ctx, untilEmpty)
 }
 
 func TestCommitAfterCleanup(t *testing.T) {
@@ -226,7 +243,7 @@ func TestContinuousStopsOnUnconfirmedCleanup(t *testing.T) {
 	runner := runnerFunc(func(context.Context, backend.Request) (backend.Outcome, error) {
 		return backend.Outcome{}, uncertain
 	})
-	if err := run(ctx, root, io.Discard, serialLimits, false, runner); !errors.Is(err, uncertain) {
+	if err := runWithRunner(ctx, root, io.Discard, serialLimits, false, runner); !errors.Is(err, uncertain) {
 		t.Fatalf("continuous worker = %v; want cleanup error", err)
 	}
 	assertAbsent(t, filepath.Dir(outboxStatus(root, p.id)))
@@ -270,8 +287,10 @@ func TestSpoolLockRejectsSecondWorker(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer lock.Close()
-	if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, neverRun(t)); err == nil || !strings.Contains(err.Error(), "holds the spool lock") {
-		t.Fatalf("second worker = %v; want lock error", err)
+	// If backend initialization runs first, the invalid parent masks the lock error.
+	config := backend.Config{Name: backend.CgroupV2Name, CgroupParent: filepath.Join(root, "missing-cgroup")}
+	if err := Run(t.Context(), root, io.Discard, serialLimits, true, config); err == nil || !strings.Contains(err.Error(), "holds the spool lock") {
+		t.Fatalf("second worker = %v; want lock error before backend initialization", err)
 	}
 }
 

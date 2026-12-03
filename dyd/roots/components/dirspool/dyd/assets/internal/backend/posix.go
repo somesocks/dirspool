@@ -17,8 +17,9 @@ import (
 
 type POSIX struct{}
 
-func (POSIX) Identity(string) Identity { return Identity{Backend: POSIXName} }
-func (POSIX) Close() error             { return nil }
+func (POSIX) Identity(string) Identity          { return Identity{Backend: POSIXName} }
+func (POSIX) Close() error                      { return nil }
+func (POSIX) CheckLaunch(context.Context) error { return nil }
 
 const (
 	terminationGrace = time.Second

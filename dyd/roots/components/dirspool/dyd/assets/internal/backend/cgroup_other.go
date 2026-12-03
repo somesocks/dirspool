@@ -2,11 +2,8 @@
 
 package backend
 
-import (
-	"context"
-	"errors"
-)
+import "errors"
 
-func openCgroupV2(context.Context, string) (ManagedRunner, error) {
+func openCgroupV2(string) (ManagedRunner, error) {
 	return nil, errors.New("cgroup v2 is only supported on Linux")
 }

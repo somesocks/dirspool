@@ -71,6 +71,22 @@ func readJSON(path string, out any) error {
 	return nil
 }
 
+// existingDir distinguishes a missing directory from an unexpected entry
+// without following a symlink at the directory itself.
+func existingDir(path string) (bool, error) {
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%s is not a directory", path)
+	}
+	return true, nil
+}
+
 func entryExists(path string) (bool, error) {
 	_, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {

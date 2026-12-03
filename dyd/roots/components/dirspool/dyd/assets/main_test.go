@@ -51,11 +51,6 @@ func TestDefaultBackend(t *testing.T) {
 	if got := run(args, &stdout, &stderr); got != code || !strings.Contains(stderr.String(), diagnostic) {
 		t.Errorf("run with defaults = %d, diagnostics %q; want %d and %q", got, stderr.String(), code, diagnostic)
 	}
-	if code != 0 {
-		if _, err := os.Lstat(spool); !os.IsNotExist(err) {
-			t.Errorf("startup failure touched the spool: %v", err)
-		}
-	}
 }
 
 func TestInvalidBackendOptions(t *testing.T) {

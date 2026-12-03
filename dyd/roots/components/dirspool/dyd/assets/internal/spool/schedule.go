@@ -102,7 +102,7 @@ func (r *reservations) release(req resources.Request) {
 type completion struct {
 	job  *queuedJob
 	task taskInstance
-	next status
+	next settled
 	err  error
 }
 
@@ -141,20 +141,22 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 	}
 	finish := func(c completion) {
 		active--
+		next := c.next.status
 		if c.err == nil {
+			w.removeSettledCgroup(c.task, c.next)
 			capacity.release(c.task.request())
 			c.job.capacity.release(c.task.request())
-			if c.next.State == "retry-wait" {
+			if next.State == "retry-wait" {
 				switch {
 				case c.job.cancelling:
 					// The attempt raced cancellation and kept its own outcome.
 					// Cancel only the retry, without changing attempt history.
-					c.next = cancelledStatus()
-					if err := c.task.updateStatus(c.next); err != nil {
+					next = cancelledStatus()
+					if err := c.task.updateStatus(next); err != nil {
 						stop(fmt.Errorf("cancel retry for job %s task %s: %w", c.job.id, c.task.spec.ID, err))
 					}
 				case stopErr == nil:
-					t := c.task.attemptNumber(c.task.number+1, c.next.RetryAt)
+					t := c.task.attemptNumber(c.task.number+1, next.RetryAt)
 					if err := c.job.enqueue(t); err != nil {
 						stop(fmt.Errorf("job %s: %w", c.job.id, err))
 					}
@@ -162,10 +164,10 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 			}
 		} else {
 			// An error is not proof of cleanup. Do not reuse the reservation.
-			c.next = status{State: "blocked", Message: c.err.Error()}
-			stop(fmt.Errorf("job %s task %s: %w", c.task.id, c.task.spec.ID, errors.Join(c.err, c.task.updateStatus(c.next))))
+			next = status{State: "blocked", Message: c.err.Error()}
+			stop(fmt.Errorf("job %s task %s: %w", c.task.id, c.task.spec.ID, errors.Join(c.err, c.task.updateStatus(next))))
 		}
-		c.job.transition("running", c.next)
+		c.job.transition("running", next)
 		publish(c.job)
 	}
 
@@ -367,8 +369,11 @@ func (w worker) discoverJob(ctx context.Context, p *project) (*queuedJob, error)
 			return nil, err
 		}
 		t := p.taskFor(spec)
-		next, err := t.recoverStatus()
+		next, _, err := t.inspectAttempts(ctx, nil)
 		if err != nil {
+			return nil, fmt.Errorf("task %s: %w", spec.ID, err)
+		}
+		if err := ensureDir(t.task); err != nil {
 			return nil, fmt.Errorf("task %s: %w", spec.ID, err)
 		}
 		switch next.State {

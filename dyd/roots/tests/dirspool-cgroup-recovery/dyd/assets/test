@@ -1,0 +1,220 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'cgroup recovery E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+[ "$#" -le 1 ] || fail 'expected at most one argument: the parent cgroup directory'
+parent=${1:-}
+if [ "$(uname -s)" != Linux ]; then
+    printf '%s\n' 'Dirspool cgroup recovery E2E skipped (non-Linux host)'
+    exit 0
+fi
+bin="$DYD_STEM/dyd/dependencies/dirspool/dyd/commands/dyd-stem-run"
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-cgroup-recovery.XXXXXXXX")
+worker=
+replacement=
+group=
+later_group=
+launch_parent=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    if [ -n "$replacement" ]; then
+        kill -TERM "$replacement" 2>/dev/null || :
+        wait "$replacement" 2>/dev/null || :
+    fi
+    for cg in "$group" "$later_group"; do
+        if [ -n "$cg" ] && [ -d "$cg" ]; then
+            printf '1\n' > "$cg/cgroup.kill" 2>/dev/null || :
+            i=0
+            while ! rmdir "$cg" 2>/dev/null; do
+                i=$((i + 1))
+                [ "$i" -lt 100 ] || break
+                sleep 0.02
+            done
+        fi
+    done
+    if [ -n "$launch_parent" ]; then rmdir "$launch_parent" 2>/dev/null || :; fi
+    rm -rf "$root"
+}
+trap cleanup 0
+
+run() {
+    spool_arg=$1
+    shift
+    set -- "$spool_arg" --until-empty --max-tasks=1 --max-cpu=1 --max-memory=64MiB "$@"
+    if [ -n "$parent" ]; then
+        set -- "$@" --cgroup-parent "$parent"
+    fi
+    exec "$bin" run "$@"
+}
+
+if ! (run "$root/probe") > "$root/probe.log" 2>&1; then
+    if [ -z "$parent" ] &&
+        grep -Eq 'no unified cgroup v2 entry|not a cgroup v2 filesystem|controller not enabled for children|permission denied|read-only file system|operation not permitted|function not implemented|operation not supported|open cgroup entry .*cgroup\.kill.*no such file' "$root/probe.log"; then
+        printf '%s\n' 'Dirspool cgroup recovery E2E skipped:'
+        grep -F 'cgroupv2 startup:' "$root/probe.log"
+        exit 0
+    fi
+    grep . "$root/probe.log" >&2
+    fail 'could not start cgroupv2 worker'
+fi
+
+create_job() {
+    project="$spool/inbox/$1"
+    mkdir -p "$project"
+    cat > "$project/job.yaml" <<'YAML'
+command: [sh, -c, 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"']
+resources: {cpu: 1, memory: 64MiB}
+retries: 1
+YAML
+    cat > "$project/run.sh" <<'SH'
+set -eu
+if [ "$DIRSPOOL_ATTEMPT" -eq 1 ]; then
+    awk -F: '$1 == "0" {print "/sys/fs/cgroup" $3}' /proc/self/cgroup > previous-cgroup
+    if [ -s "$DIRSPOOL_ATTEMPT_DIR/cgroup.json" ]; then touch binding-at-launch; fi
+    echo 'first attempt log'
+    touch ready
+    exec sleep 60
+fi
+[ ! -e "$(awk '1' previous-cgroup)" ]
+grep -Eq '"reason"[[:space:]]*:[[:space:]]*"interrupted"' "$DIRSPOOL_ATTEMPT_DIR/../0001/result.json"
+echo 'retried after recovery'
+SH
+}
+
+start_worker() {
+    # The asynchronous shell execs Dirspool so $! is the worker itself.
+    run "$spool" "$@" > "$spool/initial.log" 2>&1 &
+    worker=$!
+}
+
+wait_for_job() {
+    job_name=$1
+    i=0
+    while :; do
+        set -- "$spool/processing/"*-"$job_name"
+        job=$1
+        task="$job/.dirspool/tasks/default"
+        [ ! -f "$task/work/ready" ] || break
+        kill -0 "$worker" 2>/dev/null || fail 'worker stopped before the attempt was ready'
+        i=$((i + 1))
+        [ "$i" -lt 200 ] || fail 'attempt did not become ready'
+        sleep 0.05
+    done
+    attempt="$task/attempts/0001"
+}
+
+crash_worker() {
+    kill -KILL "$worker"
+    wait "$worker" 2>/dev/null || :
+    worker=
+}
+
+spool="$root/recovered"
+create_job crash
+start_worker
+wait_for_job crash
+group=$(awk '1' "$task/work/previous-cgroup")
+crash_worker
+grep -Fxq 'populated 1' "$group/cgroup.events" || fail 'expected an orphaned workload after worker death'
+[ ! -e "$attempt/result.json" ] || fail 'crashed worker wrote a result'
+if ! (run "$spool") > "$spool/restart.log" 2>&1; then
+    grep . "$spool/restart.log" >&2
+    fail 'restart did not recover and retry the orphaned attempt'
+fi
+[ -f "$task/work/binding-at-launch" ] || fail 'command launched before identity was recorded'
+[ ! -e "$group" ] || fail 'old cgroup remained after recovery'
+test_parent=${group%/*}
+group=
+grep -Eq '"reason"[[:space:]]*:[[:space:]]*"interrupted"' "$attempt/result.json" || fail 'recovery did not record interruption'
+if grep -Eq '"(exit_code|signal)"[[:space:]]*:' "$attempt/result.json"; then fail 'recovery invented an exit status'; fi
+grep -Fxq 'first attempt log' "$attempt/stdout.log" || fail 'first attempt logs were lost'
+grep -Fxq 'retried after recovery' "$task/attempts/0002/stdout.log" || fail 'retry did not observe cleanup and a durable result'
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$spool/outbox/${job##*/}/status.json" || fail 'retry did not succeed'
+
+# A parent that can no longer launch jobs can still recover older ones.
+# Change controllers only in a dedicated subparent owned by this test.
+original_parent=$parent
+launch_parent="$test_parent/dirspool-test-${root##*.}"
+mkdir "$launch_parent"
+printf '+cpu +memory\n' > "$launch_parent/cgroup.subtree_control"
+parent=$launch_parent
+spool="$root/cannot-launch"
+create_job crash
+start_worker
+wait_for_job crash
+group=$(awk '1' "$task/work/previous-cgroup")
+crash_worker
+grep -Fxq 'populated 1' "$group/cgroup.events" || fail 'expected an orphan before testing launch failure'
+create_job new
+printf '%s\n' '-cpu' > "$launch_parent/cgroup.subtree_control"
+if (run "$spool") > "$spool/restart.log" 2>&1; then
+    fail 'worker did not fail when the parent could no longer launch jobs'
+fi
+grep -Fq 'cpu controller not enabled for children' "$spool/restart.log" || fail 'missing launch check diagnostic'
+[ ! -e "$group" ] || fail 'launch check prevented recovery of a verifiable orphan'
+group=
+grep -Eq '"reason"[[:space:]]*:[[:space:]]*"interrupted"' "$attempt/result.json" || fail 'interruption not recorded before launch check'
+[ ! -e "$task/attempts/0002" ] || fail 'worker retried despite failed launch check'
+[ -f "$spool/inbox/new/job.yaml" ] || fail 'worker accepted new work despite failed launch check'
+rmdir "$launch_parent"
+launch_parent=
+parent=$original_parent
+
+# A blocked older job must not prevent recovery of a later orphan, but
+# the worker must finish this pass before accepting or launching anything.
+spool="$root/replaced"
+create_job a-replaced
+create_job z-recoverable
+start_worker --max-tasks=2 --max-cpu=2 --max-memory=128MiB
+wait_for_job z-recoverable
+later_job=$job
+later_task=$task
+later_attempt=$attempt
+later_group=$(awk '1' "$later_task/work/previous-cgroup")
+wait_for_job a-replaced
+group=$(awk '1' "$task/work/previous-cgroup")
+crash_worker
+grep -Fxq 'populated 1' "$later_group/cgroup.events" || fail 'later workload did not survive the crash'
+[ ! -e "$later_attempt/result.json" ] || fail 'crashed worker wrote a later result'
+create_job new
+printf '1\n' > "$group/cgroup.kill"
+i=0
+while ! rmdir "$group" 2>/dev/null; do
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || fail 'could not remove first cgroup for replacement test'
+    sleep 0.02
+done
+mkdir "$group"
+sh -c 'set -e; printf "%s\n" "$$" > "$1/cgroup.procs"; touch "$2"; exec sleep 60' sh "$group" "$root/replacement-ready" &
+replacement=$!
+i=0
+while [ ! -f "$root/replacement-ready" ]; do
+    kill -0 "$replacement" 2>/dev/null || fail 'could not populate replacement cgroup'
+    i=$((i + 1))
+    [ "$i" -lt 100 ] || fail 'replacement workload did not become ready'
+    sleep 0.02
+done
+rc=0
+(run "$spool" --max-tasks=2 --max-cpu=2 --max-memory=128MiB) > "$spool/restart.log" 2>&1 || rc=$?
+[ "$rc" -eq 1 ] || fail "restart did not block on a replacement cgroup (exit $rc)"
+grep -Fq 'cgroup identity does not match' "$spool/restart.log" || fail 'missing identity mismatch diagnostic'
+grep -Fxq 'populated 1' "$group/cgroup.events" || fail 'restart killed a replacement workload'
+[ ! -e "$attempt/result.json" ] || fail 'restart recorded a result for a blocked attempt'
+[ ! -e "$task/attempts/0002" ] || fail 'blocked attempt retried'
+[ ! -e "$spool/outbox/${job##*/}" ] || fail 'blocked attempt published an outcome'
+[ ! -e "$later_group" ] || fail 'blocked job prevented cleanup of a separate verifiable orphan'
+later_group=
+grep -Eq '"reason"[[:space:]]*:[[:space:]]*"interrupted"' "$later_attempt/result.json" || fail 'later attempt was not recorded as interrupted'
+grep -Eq '"state"[[:space:]]*:[[:space:]]*"retry-wait"' "$later_task/status.json" || fail 'later task status does not reflect recovery'
+[ ! -e "$later_task/attempts/0002" ] || fail 'worker retried the later job despite a blocker'
+[ ! -e "$spool/outbox/${later_job##*/}" ] || fail 'later job published an outcome before retry'
+[ -f "$spool/inbox/new/job.yaml" ] || fail 'worker accepted new work before recovery finished'
+
+printf '%s\n' 'Dirspool cgroup recovery E2E passed'

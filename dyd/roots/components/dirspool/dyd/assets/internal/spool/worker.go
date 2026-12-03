@@ -21,53 +21,70 @@ const metadataDir = ".dirspool"
 // Run processes the spool using the selected backend. Unless untilEmpty is
 // set, it waits for new submissions when idle.
 func Run(ctx context.Context, path string, diagnostics io.Writer, limits resources.Limits, untilEmpty bool, config backend.Config) (err error) {
-	runner, err := config.Open(ctx)
-	if err != nil {
+	if err := errors.Join(config.Validate(), limits.Validate()); err != nil {
 		return err
 	}
-	defer func() { err = errors.Join(err, runner.Close()) }()
-	return run(ctx, path, diagnostics, limits, untilEmpty, runner)
-}
-
-func run(ctx context.Context, path string, diagnostics io.Writer, limits resources.Limits, untilEmpty bool, runner backend.Runner) error {
-	if err := limits.Validate(); err != nil {
-		return err
-	}
-	absolute, err := filepath.Abs(path)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(absolute, 0755); err != nil {
-		return err
-	}
-	root, err := filepath.EvalSymlinks(absolute)
-	if err != nil {
-		return err
-	}
-	meta := filepath.Join(root, metadataDir)
-	if err := ensureDir(meta); err != nil {
-		return err
-	}
-	lock, err := lockWorker(meta)
+	root, lock, err := lockSpool(path)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
+
+	runner, err := backend.Open(config)
+	if err != nil {
+		return fmt.Errorf("%s startup: %w", config.Name, err)
+	}
+	defer func() { err = errors.Join(err, runner.Close()) }()
 
 	layout, err := openLayout(root)
 	if err != nil {
 		return err
 	}
 	w := worker{layout: layout, diagnostics: diagnostics, limits: limits, runner: runner}
-	if err := w.resumePublication(); err != nil {
-		return fmt.Errorf("resume outbox publication: %w", err)
+	if err := w.recoverStartup(ctx); err != nil {
+		return err
 	}
-	name := runner.Identity("").Backend
+	if err := runner.CheckLaunch(ctx); err != nil {
+		return fmt.Errorf("%s startup: %w", config.Name, err)
+	}
+	name := config.Name
 	if name == backend.POSIXName {
 		name += " (accounting only; no hard CPU or memory enforcement)"
 	}
 	fmt.Fprintf(diagnostics, "backend: %s; limits: %s\n", name, limits)
 	return w.schedule(ctx, untilEmpty)
+}
+
+func (w worker) recoverStartup(ctx context.Context) error {
+	var startup []error
+	if err := w.recoverWorkloads(ctx); err != nil {
+		startup = append(startup, fmt.Errorf("recover workloads: %w", err))
+	}
+	// Finishing an already staged publication does not admit any new work.
+	if err := w.resumePublication(); err != nil {
+		startup = append(startup, fmt.Errorf("resume outbox publication: %w", err))
+	}
+	return errors.Join(startup...)
+}
+
+func lockSpool(path string) (string, *os.File, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return "", nil, err
+	}
+	if err := os.MkdirAll(absolute, 0755); err != nil {
+		return "", nil, err
+	}
+	root, err := filepath.EvalSymlinks(absolute)
+	if err != nil {
+		return "", nil, err
+	}
+	meta := filepath.Join(root, metadataDir)
+	if err := ensureDir(meta); err != nil {
+		return "", nil, err
+	}
+	lock, err := lockWorker(meta)
+	return root, lock, err
 }
 
 func lockWorker(meta string) (*os.File, error) {
