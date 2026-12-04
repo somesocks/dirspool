@@ -6,23 +6,6 @@ fail() {
     exit 1
 }
 
-# Read the creation timestamp independently of the worker.
-job_timestamp() {
-    case "$(uname -s)" in
-        Linux)
-            born=$(stat -c '%W' "$1")
-            [ "$born" -gt 0 ] || fail 'birth time unavailable for the test project'
-            date -u -d "@$born" '+%Y.%m.%d-%H.%M.%S'
-            ;;
-        Darwin)
-            born=$(stat -f '%B' "$1")
-            [ "$born" -gt 0 ] || fail 'birth time unavailable for the test project'
-            date -u -r "$born" '+%Y.%m.%d-%H.%M.%S'
-            ;;
-        *) fail 'this test requires Linux or macOS' ;;
-    esac
-}
-
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-smoke.XXXXXXXX")
 trap 'rm -rf "$tmp"' 0
 spool=$(cd "$tmp" && pwd -P)/spool
@@ -46,19 +29,26 @@ printf '%s\n' 'stderr from example' >&2
 printf '%s\n' 'work from example' > output.txt
 SH
 
-# A distinct mtime makes it clear the ID must come from birth time.
+# Make mtime and creation time distinct from the eventual claim time.
 touch -t 200001010000 "$project"
-stamp=$(job_timestamp "$project")
 mv "$project" "$spool/inbox/example"
 bad="$spool/staging/reserved"
 mkdir -p "$bad/.dirspool"
 printf '%s\n' 'original metadata' > "$bad/.dirspool/status.json"
 mv "$bad" "$spool/inbox/reserved"
 
+sleep 1
+before=$(date -u '+%Y.%m.%d-%H.%M.%S')
 dirspool run "$spool" --until-empty || fail 'worker did not exit successfully'
+after=$(date -u '+%Y.%m.%d-%H.%M.%S')
 
-id="$stamp-example"
-completed="$spool/outbox/$id"
+set -- "$spool/outbox/"*-example
+[ "$#" -eq 1 ] && [ -d "$1" ] || fail 'expected exactly one completed example'
+completed=$1
+id=${completed##*/}
+stamp=${id%-example}
+printf '%s\n' "$stamp" | grep -Eq '^[0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]{2}\.[0-9]{2}\.[0-9]{2}$' || fail "invalid job ID timestamp: $id"
+LC_ALL=C awk -v stamp="$stamp" -v before="$before" -v after="$after" 'BEGIN { exit !(before <= stamp && stamp <= after) }' || fail "expected claim time in [$before, $after], got $stamp"
 job="$completed/project"
 [ -d "$job" ] && [ ! -L "$job" ] || fail 'outbox does not own the completed project'
 [ -z "$(ls "$spool/inbox")" ] || fail 'drained submissions are still in inbox'

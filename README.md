@@ -24,7 +24,7 @@ The job and all resources should be fully prepared before moving it into the inb
 
 ## How Dirspool works
 
-The worker takes `hello` from the inbox, gives it a job ID, and puts it in `processing/`. It runs the job when its resource requests fit. Once the job finishes, the worker queues the project for delivery to the outbox, including its outputs and logs:
+The worker takes `hello` from the inbox, gives it a job ID based on the time it was claimed, and puts it in `processing/`. It runs the job when its resource requests fit. Once the job finishes, the worker queues the project for delivery to the outbox, including its outputs and logs:
 
 ```text
 spool/

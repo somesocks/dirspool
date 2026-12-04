@@ -7,9 +7,48 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"dirspool/internal/backend"
 )
+
+func TestClaimTimestampForBothSubmissionForms(t *testing.T) {
+	for _, name := range []string{"example", "example.job.yaml"} {
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			w := worker{layout: testLayout(t, root), limits: serialLimits, diagnostics: io.Discard,
+				claimClock: func() time.Time {
+					return time.Date(2040, 1, 21, 21, 24, 59, 999_000_000, time.FixedZone("local", -5*60*60))
+				},
+			}
+			source := filepath.Join(w.inbox, name)
+			definition := source
+			if name == "example" {
+				if err := os.Mkdir(source, 0755); err != nil {
+					t.Fatal(err)
+				}
+				definition = filepath.Join(source, "job.yaml")
+			}
+			if err := os.WriteFile(definition, []byte("command: [echo, hello]\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			mtime := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
+			if err := os.Chtimes(source, mtime, mtime); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.registerSubmission(t.Context(), name); err != nil {
+				t.Fatal(err)
+			}
+			assertAbsent(t, source)
+			// Use a different clock for the next worker. Recovery must keep
+			// the original ID, from the claim's UTC second and base name.
+			if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, succeedRunner); err != nil {
+				t.Fatal(err)
+			}
+			assertCompletion(t, root, "2040.01.22-02.24.59-example", "succeeded")
+		})
+	}
+}
 
 func TestResumeFileIntake(t *testing.T) {
 	for _, phase := range []string{"empty-wrapper", "claimed", "promoted", "invalid-claimed", "rejecting"} {
@@ -127,9 +166,5 @@ func createNamedJobFile(t *testing.T, l layout, name, definition string) (path, 
 	if err := os.WriteFile(path, []byte(definition), 0644); err != nil {
 		t.Fatal(err)
 	}
-	created, err := birthTime(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return path, created.UTC().Format("2006.01.02-15.04.05") + "-" + name
+	return path, jobIDAtClaim(name, testClaimTime())
 }

@@ -1,22 +1,6 @@
 package spool
 
-import (
-	"fmt"
-	"time"
-
-	"golang.org/x/sys/unix"
-)
-
-func birthTime(path string) (time.Time, error) {
-	var stat unix.Statx_t
-	if err := unix.Statx(unix.AT_FDCWD, path, unix.AT_SYMLINK_NOFOLLOW, unix.STATX_BTIME, &stat); err != nil {
-		return time.Time{}, fmt.Errorf("read birth time of %s: %w", path, err)
-	}
-	if stat.Mask&unix.STATX_BTIME == 0 {
-		return time.Time{}, fmt.Errorf("birth time unavailable for %s", path)
-	}
-	return time.Unix(stat.Btime.Sec, int64(stat.Btime.Nsec)), nil
-}
+import "golang.org/x/sys/unix"
 
 func mountIdentity(path string) (uint64, error) {
 	var info unix.Statx_t

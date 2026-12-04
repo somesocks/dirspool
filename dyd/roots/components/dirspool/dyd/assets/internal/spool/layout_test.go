@@ -286,11 +286,7 @@ func TestContinuousWorkerRetriesDelivery(t *testing.T) {
 	if err := os.WriteFile(incoming, []byte("command: [echo, later]\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	born, err := birthTime(incoming)
-	if err != nil {
-		t.Fatal(err)
-	}
-	other := born.UTC().Format("2006.01.02-15.04.05") + "-later"
+	other := jobIDAtClaim("later", testClaimTime())
 	if err := renameNoReplace(incoming, filepath.Join(l.inbox, "later.job.yaml")); err != nil {
 		t.Fatal(err)
 	}

@@ -18,6 +18,8 @@ import (
 
 var serialLimits = resources.Limits{Tasks: 1, Request: resources.DefaultRequest()}
 
+func testClaimTime() time.Time { return time.Date(2026, 1, 20, 12, 24, 59, 0, time.UTC) }
+
 type runnerFunc func(context.Context, backend.Request) (backend.Outcome, error)
 
 func (runnerFunc) Identity(id string) backend.Identity { return (backend.POSIX{}).Identity(id) }
@@ -40,7 +42,7 @@ func runWithRunner(ctx context.Context, path string, diagnostics io.Writer, limi
 	if err != nil {
 		return err
 	}
-	w := worker{layout: layout, diagnostics: diagnostics, limits: limits, runner: runner}
+	w := worker{layout: layout, diagnostics: diagnostics, limits: limits, runner: runner, claimClock: testClaimTime}
 	if err := w.recoverStartup(ctx); err != nil {
 		return err
 	}
@@ -48,6 +50,7 @@ func runWithRunner(ctx context.Context, path string, diagnostics io.Writer, limi
 }
 
 func (w worker) registerOne(name string) error {
+	w.claimClock = testClaimTime
 	return w.registerSubmission(context.Background(), name)
 }
 
@@ -211,7 +214,7 @@ func TestJobCollisionLeavesInboxIntact(t *testing.T) {
 func TestRegistrationReconsidersInboxIssues(t *testing.T) {
 	root, p := submission(t)
 	var diagnostics strings.Builder
-	w := worker{layout: testLayout(t, root), diagnostics: &diagnostics, limits: serialLimits}
+	w := worker{layout: testLayout(t, root), diagnostics: &diagnostics, limits: serialLimits, claimClock: testClaimTime}
 	if err := os.Mkdir(p.dir, 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -309,11 +312,7 @@ func submission(t *testing.T) (string, taskInstance) {
 	if err := os.WriteFile(filepath.Join(incoming, "job.yaml"), []byte("command: [echo, hello]\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	born, err := birthTime(incoming)
-	if err != nil {
-		t.Fatal(err)
-	}
-	p := newProject(filepath.Join(root, "processing"), born.UTC().Format("2006.01.02-15.04.05")+"-example")
+	p := newProject(filepath.Join(root, "processing"), jobIDAtClaim("example", testClaimTime()))
 	return root, p.taskFor(taskSpec{ID: job.SingleTaskID})
 }
 

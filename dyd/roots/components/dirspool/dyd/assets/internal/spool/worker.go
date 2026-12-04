@@ -106,6 +106,7 @@ type worker struct {
 	diagnostics io.Writer
 	limits      resources.Limits
 	runner      backend.Runner
+	claimClock  func() time.Time
 }
 
 func (w worker) register(ctx context.Context, previous map[string]error) (map[string]error, error) {
@@ -158,15 +159,21 @@ func (w worker) registerSubmission(ctx context.Context, name string) error {
 	if !ok {
 		return nil
 	}
-	creation, err := birthTime(source)
-	if err != nil {
-		return &submissionError{err}
+	// Pick the ID before the inbox rename so recovery uses the same ID
+	// from the claim directory, even if registration finishes much later.
+	clock := w.claimClock
+	if clock == nil {
+		clock = now
 	}
-	id := creation.UTC().Format("2006.01.02-15.04.05") + "-" + base
+	id := jobIDAtClaim(base, clock())
 	if err := w.checkJobID(id); err != nil {
 		return err
 	}
 	return w.claimSubmission(ctx, id, source, info.IsDir())
+}
+
+func jobIDAtClaim(name string, at time.Time) string {
+	return at.UTC().Format("2006.01.02-15.04.05") + "-" + name
 }
 
 func (w worker) checkJobID(id string) error {
