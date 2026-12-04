@@ -33,16 +33,15 @@ func runUntilEmpty(ctx context.Context, root string, diagnostics io.Writer, limi
 }
 
 func runWithRunner(ctx context.Context, path string, diagnostics io.Writer, limits resources.Limits, untilEmpty bool, runner backend.Runner) error {
-	root, lock, err := lockSpool(path)
+	l, lock, err := lockSpool(path)
 	if err != nil {
 		return err
 	}
 	defer lock.Close()
-	layout, err := openLayout(root)
-	if err != nil {
+	if err := ensureDir(l.outtake); err != nil {
 		return err
 	}
-	w := worker{layout: layout, diagnostics: diagnostics, limits: limits, runner: runner, claimClock: testClaimTime}
+	w := worker{layout: l, diagnostics: diagnostics, limits: limits, runner: runner, claimClock: testClaimTime}
 	if err := w.recoverStartup(ctx); err != nil {
 		return err
 	}
@@ -276,7 +275,7 @@ func TestRejectSubmittedMetadata(t *testing.T) {
 	}
 	assertAbsent(t, source)
 	assertAbsent(t, p.dir)
-	assertAbsent(t, filepath.Join(root, metadataDir, "rejected"))
+	assertAbsent(t, filepath.Join(layoutAt(root).meta, "rejected"))
 	got := assertCompletion(t, root, p.id, "rejected")
 	if !strings.Contains(got.Message, "remove it before resubmitting") || !strings.Contains(diagnostics.String(), deliveryPath(p.id)) {
 		t.Fatalf("rejection lacks actionable reason and location: %+v, %q", got, diagnostics.String())
@@ -289,11 +288,11 @@ func TestRejectSubmittedMetadata(t *testing.T) {
 
 func TestSpoolLockRejectsSecondWorker(t *testing.T) {
 	root, _ := submission(t)
-	meta := filepath.Join(root, metadataDir)
-	if err := ensureDir(meta); err != nil {
+	l := layoutAt(root)
+	if err := l.prepareWorkerDir(); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := lockWorker(meta)
+	lock, err := lockWorker(l.meta)
 	if err != nil {
 		t.Fatal(err)
 	}

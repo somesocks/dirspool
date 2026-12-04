@@ -24,7 +24,7 @@ func Run(ctx context.Context, path string, diagnostics io.Writer, limits resourc
 	if err := errors.Join(config.Validate(), limits.Validate()); err != nil {
 		return err
 	}
-	root, lock, err := lockSpool(path)
+	l, lock, err := lockSpool(path)
 	if err != nil {
 		return err
 	}
@@ -36,11 +36,10 @@ func Run(ctx context.Context, path string, diagnostics io.Writer, limits resourc
 	}
 	defer func() { err = errors.Join(err, runner.Close()) }()
 
-	layout, err := openLayout(root)
-	if err != nil {
+	if err := ensureDir(l.outtake); err != nil {
 		return err
 	}
-	w := worker{layout: layout, diagnostics: diagnostics, limits: limits, runner: runner}
+	w := worker{layout: l, diagnostics: diagnostics, limits: limits, runner: runner}
 	if err := w.recoverStartup(ctx); err != nil {
 		return err
 	}
@@ -66,24 +65,24 @@ func (w worker) recoverStartup(ctx context.Context) error {
 	return errors.Join(startup...)
 }
 
-func lockSpool(path string) (string, *os.File, error) {
+func lockSpool(path string) (layout, *os.File, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
-		return "", nil, err
+		return layout{}, nil, err
 	}
 	if err := os.MkdirAll(absolute, 0755); err != nil {
-		return "", nil, err
+		return layout{}, nil, err
 	}
 	root, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
-		return "", nil, err
+		return layout{}, nil, err
 	}
-	meta := filepath.Join(root, metadataDir)
-	if err := ensureDir(meta); err != nil {
-		return "", nil, err
+	l := layoutAt(root)
+	if err := l.prepareWorkerDir(); err != nil {
+		return layout{}, nil, err
 	}
-	lock, err := lockWorker(meta)
-	return root, lock, err
+	lock, err := lockWorker(l.meta)
+	return l, lock, err
 }
 
 func lockWorker(meta string) (*os.File, error) {

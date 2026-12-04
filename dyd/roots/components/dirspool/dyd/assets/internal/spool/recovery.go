@@ -22,7 +22,7 @@ func (w worker) recoverWorkloads(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(append(issues, err)...)
 		}
-		if !entry.IsDir() {
+		if !isProcessingJob(entry) {
 			continue
 		}
 		id := entry.Name()

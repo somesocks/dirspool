@@ -5,9 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
-const outtakeDir = "outtake"
+const (
+	processingDir = "processing"
+	outtakeDir    = "outtake"
+)
 
 type layout struct {
 	inbox, processing, outbox, outtake string
@@ -17,26 +21,35 @@ type layout struct {
 }
 
 func layoutAt(root string) layout {
-	inbox, outbox := filepath.Join(root, "inbox"), filepath.Join(root, "outbox")
-	meta := filepath.Join(root, metadataDir)
+	return layoutFor(filepath.Join(root, "inbox"), filepath.Join(root, processingDir), filepath.Join(root, "outbox"))
+}
+
+func layoutFor(inbox, processing, outbox string) layout {
+	meta := filepath.Join(processing, metadataDir)
 	outtake := filepath.Join(meta, outtakeDir)
 	return layout{
-		inbox: inbox, processing: filepath.Join(root, "processing"), outbox: outbox, outtake: outtake,
+		inbox: inbox, processing: processing, outbox: outbox, outtake: outtake,
 		meta: meta, intake: filepath.Join(meta, "intake"), intakePending: filepath.Join(meta, "intake-pending"),
 		claims: filepath.Join(inbox, metadataDir, "claims"), retired: filepath.Join(inbox, metadataDir, "retired"),
 		outboxStage: filepath.Join(outbox, metadataDir, "publication"), retiredOuttake: filepath.Join(outtake, metadataDir),
 	}
 }
 
-func openLayout(root string) (layout, error) {
-	l := layoutAt(root)
-	for _, dir := range []string{l.processing, l.outtake} {
-		if err := ensureDir(dir); err != nil {
-			return layout{}, err
-		}
+// prepareWorkerDir creates only the directories needed to acquire the lock.
+// Initialize the rest of the worker state after taking that lock.
+func (l layout) prepareWorkerDir() error {
+	if err := ensureDir(l.processing); err != nil {
+		return err
 	}
-	return l, syncDir(l.processing)
+	return ensureDir(l.meta)
 }
+
+func isProcessingJob(entry os.DirEntry) bool {
+	return entry.IsDir() && !isMetadataDir(entry.Name())
+}
+
+// A processing mount may be case-insensitive (for example, on macOS).
+func isMetadataDir(name string) bool { return strings.EqualFold(name, metadataDir) }
 
 type jobStatus struct {
 	JobID      string         `json:"job_id"`

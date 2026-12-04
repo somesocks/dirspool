@@ -374,14 +374,11 @@ var succeedRunner = runnerFunc(func(context.Context, backend.Request) (backend.O
 
 func testLayout(t *testing.T, root string) layout {
 	t.Helper()
-	if err := ensureDir(filepath.Join(root, metadataDir)); err != nil {
+	l := layoutAt(root)
+	if err := l.prepareWorkerDir(); err != nil {
 		t.Fatal(err)
 	}
-	l, err := openLayout(root)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, dir := range []string{l.inbox, l.outbox} {
+	for _, dir := range []string{l.inbox, l.outbox, l.outtake} {
 		if err := ensureDir(dir); err != nil {
 			t.Fatal(err)
 		}

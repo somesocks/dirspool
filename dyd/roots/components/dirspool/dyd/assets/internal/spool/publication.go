@@ -14,7 +14,7 @@ import (
 
 func (l layout) deliveryDir(id string) string { return filepath.Join(l.outtake, id) }
 
-func deliveryPath(id string) string { return filepath.Join(metadataDir, outtakeDir, id) }
+func deliveryPath(id string) string { return filepath.Join(processingDir, metadataDir, outtakeDir, id) }
 
 func (l layout) deliveryRecord(id string) (jobStatus, error) {
 	var r jobStatus

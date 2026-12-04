@@ -6,11 +6,23 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"dirspool/internal/backend"
 )
+
+func TestWorkerStateIsNotAJob(t *testing.T) {
+	root := t.TempDir()
+	l := testLayout(t, root)
+	for _, id := range []string{metadataDir, strings.ToUpper(metadataDir)} {
+		if saved, err := RequestCancellation(root, id); saved || err == nil || !strings.Contains(err.Error(), "invalid job ID") {
+			t.Errorf("cancel %q = %t, %v; want invalid job ID", id, saved, err)
+		}
+	}
+	assertAbsent(t, filepath.Join(l.meta, metadataDir))
+}
 
 func TestCancelPendingJobWithoutWorker(t *testing.T) {
 	root, p := submission(t)

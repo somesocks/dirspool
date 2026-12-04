@@ -11,21 +11,25 @@ root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-transfer.XXXXXXXX")
 spool="$root/spool"
 worker=
 inbox_mounted=
+processing_mounted=
 outbox_mounted=
 cleanup() {
     if [ -n "$worker" ]; then
         kill -TERM "$worker" 2>/dev/null || :
         wait "$worker" 2>/dev/null || :
     fi
-    [ -z "$inbox_mounted" ] || umount "$spool/inbox"
     [ -z "$outbox_mounted" ] || umount "$spool/outbox"
+    [ -z "$processing_mounted" ] || umount "$spool/processing"
+    [ -z "$inbox_mounted" ] || umount "$spool/inbox"
     rm -rf "$root"
 }
 trap cleanup 0
-mkdir -p "$spool/inbox" "$spool/outbox"
+mkdir -p "$spool/inbox" "$spool/processing" "$spool/outbox"
 if [ "${1:-}" = --cross-mounts ]; then
     mount -t tmpfs -o size=8m none "$spool/inbox"
     inbox_mounted=yes
+    mount -t tmpfs -o size=8m none "$spool/processing"
+    processing_mounted=yes
     mount -t tmpfs -o size=8m none "$spool/outbox"
     outbox_mounted=yes
 fi
@@ -52,6 +56,8 @@ job=$1
 id=${job##*/}
 [ -f "$job/job.yaml" ] && [ ! -e "$spool/inbox/example" ] || fail 'worker did not transfer the submission to processing'
 [ ! -e "$spool/outbox/$id" ] || fail 'partial completion was visible'
+[ -f "$spool/processing/.dirspool/worker.lock" ] || fail 'worker lock is missing from processing'
+[ ! -e "$spool/.dirspool" ] || fail 'worker created state at the spool root'
 # Block the final commit after execution. Removing this foreign entry must
 # let restart finish the saved attempt's publication without running it again.
 mkdir "$spool/outbox/$id"
@@ -68,15 +74,15 @@ grep -Fq 'job ID collision' "$root/initial.log" || fail 'missing outbox collisio
 grep -Fxq foreign "$spool/outbox/$id/foreign" || fail 'worker modified conflicting entry'
 [ ! -e "$job" ] || fail 'worker left the finished job in processing'
 [ ! -e "$spool/outtake" ] || fail 'worker created a public outtake directory'
-grep -Fxq output "$spool/.dirspool/outtake/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'private outtake is missing output'
+grep -Fxq output "$spool/processing/.dirspool/outtake/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'private outtake is missing output'
 dirspool status "$spool" > "$root/status"
-grep -F ".dirspool/outtake/$id" "$root/status" | grep -Fq 'awaiting outbox delivery' || fail 'status does not show the blocked delivery'
+grep -F "processing/.dirspool/outtake/$id" "$root/status" | grep -Fq 'awaiting outbox delivery' || fail 'status does not show the blocked delivery'
 set -- "$spool/outbox/"*-later
 grep -Fxq later "$1/project/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'blocked delivery prevented an unrelated job from finishing'
 rm "$spool/outbox/$id/foreign"
 rmdir "$spool/outbox/$id"
 dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'restart did not deliver the completed project'
-[ ! -e "$spool/.dirspool/outtake/$id" ] || fail 'worker left a copy in private outtake'
+[ ! -e "$spool/processing/.dirspool/outtake/$id" ] || fail 'worker left a copy in private outtake'
 if [ "$outbox_mounted" = yes ]; then
     [ -d "$spool/outbox/.dirspool/publication" ] || fail 'cross-mount delivery did not stage a copy'
 else

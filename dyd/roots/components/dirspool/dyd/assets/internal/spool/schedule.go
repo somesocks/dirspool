@@ -446,7 +446,7 @@ func (w worker) discover(ctx context.Context, q *queue) ([]*queuedJob, error) {
 			return nil, err
 		}
 		id := entry.Name()
-		if !entry.IsDir() {
+		if !isProcessingJob(entry) {
 			continue
 		}
 		if p, ok := q.jobs[id]; ok {

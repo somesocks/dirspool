@@ -39,7 +39,7 @@ spool/
           tasks/default/attempts/0001/stdout.log
 ```
 
-If the inbox is unavailable, the worker pauses intake and keeps running accepted jobs. If delivery fails, the worker keeps the project locally and other jobs keep running. Retrying delivery doesn’t rerun the job. The outbox holds the completed project itself, not a link back to the worker. You can mount separate filesystems at `spool/inbox` and `spool/outbox`; keep `processing/` and the worker’s state on the same local filesystem.
+If the inbox is unavailable, the worker pauses intake and keeps running accepted jobs. If delivery fails, the worker keeps the project locally and other jobs keep running. Retrying delivery doesn’t rerun the job. The outbox holds the completed project itself, not a link back to the worker. You can mount `spool/inbox`, `spool/processing`, and `spool/outbox` on separate filesystems. Keep `processing/` on a local filesystem.
 
 ## Job definition
 

@@ -108,7 +108,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 	}
 	for _, entry := range processing {
 		id := entry.Name()
-		if !entry.IsDir() || known[id] {
+		if !isProcessingJob(entry) || known[id] {
 			continue
 		}
 		row, liveErr := newProject(l.processing, id).inspectStatus()
@@ -159,7 +159,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 		if present {
 			rows = append(rows, statusRow{
 				jobStatus: jobStatus{JobID: id, State: "pending"},
-				path:      filepath.Join(metadataDir, "intake", id), hint: "awaiting intake",
+				path:      filepath.Join(processingDir, metadataDir, "intake", id), hint: "awaiting intake",
 			})
 		}
 	}

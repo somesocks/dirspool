@@ -17,7 +17,7 @@ type cancellationRequest struct {
 }
 
 func validJobID(id string) bool {
-	return filepath.IsLocal(id) && filepath.Base(id) == id && id != "."
+	return filepath.IsLocal(id) && filepath.Base(id) == id && id != "." && !isMetadataDir(id)
 }
 
 // RequestCancellation durably records a request without taking the worker
