@@ -26,9 +26,10 @@ func (w worker) recoverWorkloads(ctx context.Context) error {
 			continue
 		}
 		id := entry.Name()
-		published, err := w.completionPublished(id)
+		p := newProject(w.processing, id)
+		published, err := w.legacyCompletion(p)
 		if err == nil && !published {
-			err = w.recoverProject(ctx, newProject(w.processing, id))
+			err = w.recoverProject(ctx, p)
 		}
 		if err != nil {
 			issues = append(issues, fmt.Errorf("job %s: %w", id, err))

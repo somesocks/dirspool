@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -19,7 +20,7 @@ func TestRetryRequiresPublishedRunnableJob(t *testing.T) {
 		if err := w.registerOne("example"); err != nil {
 			t.Fatal(err)
 		}
-		if err := w.stagePublication(jobStatus{JobID: p.id, State: "completed", Outcome: "succeeded"}); err != nil {
+		if err := w.queueDelivery(t.Context(), jobStatus{JobID: p.id, State: "completed", Outcome: "succeeded"}); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := Retry(t.Context(), root, p.id); err == nil || !strings.Contains(err.Error(), "no completed entry in outbox/") {
@@ -53,6 +54,10 @@ func TestRetryCopiesProjectFiles(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := os.Chmod(script, 0750); err != nil {
+				t.Fatal(err)
+			}
+			mtime := time.Unix(1_000_000_000, 0)
+			if err := os.Chtimes(script, mtime, mtime); err != nil {
 				t.Fatal(err)
 			}
 			if err := os.Symlink("run.sh", filepath.Join(p.dir, "link")); err != nil {
@@ -92,8 +97,8 @@ func TestRetryCopiesProjectFiles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if info, err := os.Stat(filepath.Join(copied, "run.sh")); err != nil || info.Mode().Perm() != 0750 || os.SameFile(info, originalInfo) {
-				t.Fatalf("copied script info = %v, %v; want separate file with mode 0750", info, err)
+			if info, err := os.Stat(filepath.Join(copied, "run.sh")); err != nil || info.Mode().Perm() != 0750 || !info.ModTime().Equal(mtime) || os.SameFile(info, originalInfo) {
+				t.Fatalf("copied script info = %v, %v; want separate file with original mode and modification time", info, err)
 			}
 			assertCompletion(t, root, p.id, outcome)
 		})
@@ -120,7 +125,7 @@ func TestRetryCopyFailureLeavesInboxEmpty(t *testing.T) {
 		t.Fatalf("retry = %v; want copy failure", err)
 	}
 	assertEmptyInbox(t, filepath.Join(root, "inbox"))
-	if staged, err := filepath.Glob(filepath.Join(root, ".retry-*")); err != nil || len(staged) != 0 {
+	if staged, err := filepath.Glob(filepath.Join(root, "inbox", metadataDir, ".retry-*")); err != nil || len(staged) != 0 {
 		t.Fatalf("temporary copies = %v, %v; want none", staged, err)
 	}
 	if info, err := os.Stat(inputs); err != nil || info.Mode().Perm() != 0555 {
@@ -146,15 +151,24 @@ func completedRetrySource(t *testing.T, outcome string) (string, taskInstance) {
 	if err := w.registerOne("example"); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.publishJob(jobStatus{JobID: p.id, State: "completed", Outcome: outcome}); err != nil {
+	if err := w.queueDelivery(t.Context(), jobStatus{JobID: p.id, State: "completed", Outcome: outcome}); err != nil {
 		t.Fatal(err)
 	}
-	return root, p
+	if err := w.deliver(t.Context(), p.id); err != nil {
+		t.Fatal(err)
+	}
+	return root, archivedTask(p)
 }
 
 func assertEmptyInbox(t *testing.T, inbox string) {
 	t.Helper()
-	if entries, err := os.ReadDir(inbox); err != nil || len(entries) != 0 {
-		t.Fatalf("inbox = %v, %v; want empty", entries, err)
+	entries, err := os.ReadDir(inbox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if entry.Name() != metadataDir {
+			t.Fatalf("inbox = %v; want no submissions", entries)
+		}
 	}
 }

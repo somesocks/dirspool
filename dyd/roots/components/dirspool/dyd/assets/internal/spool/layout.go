@@ -7,61 +7,96 @@ import (
 	"path/filepath"
 )
 
+const outtakeDir = "outtake"
+
 type layout struct {
-	inbox, processing, outbox string
-	intake, publication       string
+	inbox, processing, outbox, outtake string
+	meta, intake, claims, retired      string
+	outboxStage, retiredOuttake        string
 }
 
 func layoutAt(root string) layout {
+	inbox, outbox := filepath.Join(root, "inbox"), filepath.Join(root, "outbox")
+	meta := filepath.Join(root, metadataDir)
+	outtake := filepath.Join(meta, outtakeDir)
 	return layout{
-		inbox: filepath.Join(root, "inbox"), processing: filepath.Join(root, "processing"),
-		outbox: filepath.Join(root, "outbox"), intake: filepath.Join(root, metadataDir, "intake"),
-		publication: filepath.Join(root, metadataDir, "publication"),
+		inbox: inbox, processing: filepath.Join(root, "processing"), outbox: outbox, outtake: outtake,
+		meta: meta, intake: filepath.Join(meta, "intake"),
+		claims: filepath.Join(inbox, metadataDir, "claims"), retired: filepath.Join(inbox, metadataDir, "retired"),
+		outboxStage: filepath.Join(outbox, metadataDir, "publication"), retiredOuttake: filepath.Join(outtake, metadataDir),
 	}
 }
 
 func openLayout(root string) (layout, error) {
 	l := layoutAt(root)
-	for _, dir := range []string{l.inbox, l.processing, l.outbox} {
+	for _, dir := range []string{l.inbox, l.processing, l.outtake} {
 		if err := ensureDir(dir); err != nil {
 			return layout{}, err
 		}
 	}
-	// Intake may have been interrupted between the rename and parent syncs.
 	return l, errors.Join(syncDir(l.processing), syncDir(l.inbox))
 }
 
 type jobStatus struct {
-	JobID   string         `json:"job_id"`
-	State   string         `json:"state"`
-	Outcome string         `json:"outcome,omitempty"`
-	Message string         `json:"message,omitempty"`
-	Tasks   map[string]int `json:"tasks,omitempty"`
+	JobID      string         `json:"job_id"`
+	State      string         `json:"state"`
+	Outcome    string         `json:"outcome,omitempty"`
+	Message    string         `json:"message,omitempty"`
+	Tasks      map[string]int `json:"tasks,omitempty"`
+	TransferID string         `json:"transfer_id,omitempty"`
 }
 
 func (l layout) completionPublished(id string) (bool, error) {
-	dir := filepath.Join(l.outbox, id)
-	if exists, err := entryExists(dir); err != nil || !exists {
+	_, found, err := l.completedProject(id)
+	return found, err
+}
+
+// Only older processing projects can be completed in place. New ones have
+// a local intake receipt and never need to consult the outbox for admission.
+func (l layout) legacyCompletion(p *project) (bool, error) {
+	if present, err := entryExists(filepath.Join(p.meta, intakeReceipt)); err != nil || present {
 		return false, err
+	}
+	info, err := os.Lstat(filepath.Join(l.outbox, p.id, "project"))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return false, err
+	}
+	return l.completionPublished(p.id)
+}
+
+// A historical completion may still have the original relative link. Read
+// that format, but never treat it as permission to remove the local project.
+func (l layout) completedProject(id string) (string, bool, error) {
+	dir := filepath.Join(l.outbox, id)
+	if exists, err := existingDir(dir); err != nil || !exists {
+		return "", false, err
 	}
 	var record jobStatus
 	if err := readJSON(filepath.Join(dir, "status.json"), &record); err != nil {
-		return false, err
+		return "", false, err
 	}
-	if record.JobID == id && record.State == "completed" && record.Outcome == "rejected" {
-		return false, fmt.Errorf("outbox/%s is a rejected submission and has no runnable project", id)
+	if record.JobID != id || record.State != "completed" || (!acceptedOutcome(record.Outcome) && record.Outcome != "rejected") {
+		return "", false, fmt.Errorf("outbox/%s is not a completion for its processing project", id)
 	}
-	if record.JobID != id || record.State != "completed" || !acceptedOutcome(record.Outcome) {
-		return false, fmt.Errorf("outbox/%s is not a completion for its processing project", id)
-	}
-	target, err := os.Readlink(filepath.Join(dir, "project"))
+	path := filepath.Join(dir, "project")
+	info, err := os.Lstat(path)
 	if err != nil {
-		return false, err
+		return "", false, err
 	}
-	if target != projectLink(id) {
-		return false, fmt.Errorf("outbox/%s points to a different project", id)
+	if !info.IsDir() {
+		target, err := os.Readlink(path)
+		if err != nil || target != projectLink(id) || record.TransferID != "" || record.Outcome == "rejected" {
+			return "", false, fmt.Errorf("outbox/%s has an invalid project", id)
+		}
+		path = filepath.Join(l.processing, id)
 	}
-	return true, nil
+	if record.Outcome == "rejected" {
+		return "", false, fmt.Errorf("outbox/%s is a rejected submission and has no runnable project", id)
+	}
+	return path, true, nil
 }
 
 func acceptedOutcome(outcome string) bool {
@@ -69,106 +104,3 @@ func acceptedOutcome(outcome string) bool {
 }
 
 func projectLink(id string) string { return filepath.Join("..", "..", "processing", id) }
-
-// There is only one in-flight publication: intake and job completion both run
-// on the scheduler goroutine under the spool lock. The private directory is
-// preparation, not a completion record. Only the rename into outbox commits.
-func (l layout) stagePublication(record jobStatus) error {
-	if err := os.Mkdir(l.publication, 0755); err != nil {
-		return err
-	}
-	if err := syncDir(filepath.Dir(l.publication)); err != nil {
-		return err
-	}
-	return writeJSON(filepath.Join(l.publication, "status.json"), record)
-}
-
-func (l layout) publishRejection(id, source, reason string) error {
-	record := jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: reason}
-	if err := l.stagePublication(record); err != nil {
-		return err
-	}
-	// Move the entire project; don't read or modify its reserved metadata.
-	if err := renameNoReplace(source, filepath.Join(l.publication, "project")); err != nil {
-		return err
-	}
-	return l.commitPublication(record)
-}
-
-func (l layout) publishJob(record jobStatus) error {
-	if err := l.stagePublication(record); err != nil {
-		return err
-	}
-	// Relative to the final entry under outbox, not the private staging path.
-	if err := os.Symlink(projectLink(record.JobID), filepath.Join(l.publication, "project")); err != nil {
-		return err
-	}
-	return l.commitPublication(record)
-}
-
-func (l layout) commitPublication(record jobStatus) error {
-	if err := syncDir(l.publication); err != nil {
-		return err
-	}
-	if record.Outcome == "rejected" {
-		if err := syncDir(l.inbox); err != nil {
-			return err
-		}
-		// A wrapped file came from private intake rather than the inbox.
-		// Sync both possible source parents when resuming a rejection.
-		if err := syncDir(l.intake); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
-	if err := renameNoReplace(l.publication, filepath.Join(l.outbox, record.JobID)); err != nil {
-		return fmt.Errorf("publish outbox/%s: %w", record.JobID, err)
-	}
-	return errors.Join(syncDir(l.outbox), syncDir(filepath.Dir(l.publication)))
-}
-
-func (l layout) resumePublication() error {
-	info, err := os.Lstat(l.publication)
-	if errors.Is(err, os.ErrNotExist) {
-		// An interrupted worker might have renamed the entry before syncing
-		// its parents. Make the visible rename durable before draining.
-		return errors.Join(syncDir(l.outbox), syncDir(filepath.Dir(l.publication)))
-	}
-	if err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return errors.New("outbox publication staging path is not a directory")
-	}
-	project, err := os.Lstat(filepath.Join(l.publication, "project"))
-	if errors.Is(err, os.ErrNotExist) {
-		// No rejection was moved, and no link is ready. Intake or normal
-		// attempt reconciliation can start the interrupted publication again.
-		if err := os.RemoveAll(l.publication); err != nil {
-			return err
-		}
-		return syncDir(filepath.Dir(l.publication))
-	}
-	if err != nil {
-		return err
-	}
-	var record jobStatus
-	if err := readJSON(filepath.Join(l.publication, "status.json"), &record); err != nil {
-		return err
-	}
-	if !validJobID(record.JobID) || record.State != "completed" {
-		return errors.New("invalid staged outbox record")
-	}
-	switch record.Outcome {
-	case "rejected":
-		if !project.IsDir() || record.Message == "" {
-			return errors.New("staged rejection lacks its project or reason")
-		}
-	case "succeeded", "failed", "cancelled":
-		if project.Mode()&os.ModeSymlink == 0 {
-			return errors.New("staged job completion lacks its project link")
-		}
-	default:
-		return fmt.Errorf("invalid staged outcome %q", record.Outcome)
-	}
-	return l.commitPublication(record)
-}

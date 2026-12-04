@@ -64,8 +64,8 @@ func TestCancelDelayedRetryBetweenWorkers(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCompletion(t, root, p.id, "cancelled")
-	assertAbsent(t, filepath.Join(p.attempts, "0002"))
-	after, err := os.ReadFile(resultPath)
+	assertAbsent(t, filepath.Join(archivedTask(p).attempts, "0002"))
+	after, err := os.ReadFile(filepath.Join(archivedTask(p).attempt, "result.json"))
 	if err != nil || string(before) != string(after) {
 		t.Fatalf("cancelling the retry changed the first attempt result: %v", err)
 	}
@@ -100,7 +100,7 @@ func TestRestartAfterCancelledAttemptBeforePublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertCompletion(t, root, p.id, "cancelled")
-	readRecord(t, filepath.Join(p.task, "status.json"), &next)
+	readRecord(t, filepath.Join(archivedTask(p).task, "status.json"), &next)
 	if next.State != "cancelled" {
 		t.Fatalf("recovered status = %+v; want cancelled", next)
 	}
@@ -188,8 +188,9 @@ func TestCancellationWaitsForCleanup(t *testing.T) {
 				return
 			}
 			assertCompletion(t, root, p.id, tc.jobOutcome)
+			assertAbsent(t, filepath.Join(archivedTask(p).attempts, "0002"))
 			var got result
-			readRecord(t, filepath.Join(p.attempt, "result.json"), &got)
+			readRecord(t, filepath.Join(archivedTask(p).attempt, "result.json"), &got)
 			if got.Reason != tc.outcome.Reason || (got.Reason == "cancelled" && !got.RetryAt.IsZero()) {
 				t.Fatalf("attempt history = %+v; want %s", got, tc.outcome.Reason)
 			}

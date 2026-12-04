@@ -36,21 +36,25 @@ Worker YAML configuration is deferred.
 ```text
 spool/
   inbox/                  # complete submissions awaiting intake
-  processing/<id>/        # stable project path for accepted jobs
+  processing/<id>/        # local project path while execution is unfinished
   outbox/<id>/            # committed completion
     status.json           # outcome, task counts or rejection reason
-    project               # relative link, or the original rejected directory
+    project/              # completed project or rejected submission
 ```
 
-Prepare a submission outside `inbox/`, finish all writes, then atomically rename it into `inbox/` on the same filesystem. A submission is a project directory or a regular file named `NAME.job.yaml`. Wrap a standalone file as `job.yaml` in a new project directory; do not bring in neighboring files. Finish interrupted wrapping before accepting new inbox entries. A user-managed `staging/` directory is optional, not part of the spool protocol. No READY marker. Do not copy directly into `inbox/` or overwrite an existing submission.
+Prepare a submission outside the visible inbox, finish all writes, then atomically rename it into `inbox/` on the inbox filesystem. A submission is a project directory or a regular file named `NAME.job.yaml`. Wrap a standalone file as `job.yaml` in a new project directory; do not bring in neighboring files. Finish interrupted wrapping before accepting new inbox entries. A user-managed `staging/` directory is optional, not part of the spool protocol. No READY marker. Do not copy directly into `inbox/` or overwrite an existing submission.
+
+`inbox/.dirspool/` is reserved for Dirspool’s intake state. Do not put submissions or other user files there.
 
 The worker considers submissions present at startup and those arriving while it is active. Use the birth time of the submitted directory or file, not its modification time or metadata change time. If birth time is unavailable, report the error and leave the submission intact. Birth time reflects creation, not necessarily upload completion.
 
-The ID is `YYYY.MM.DD-HH.MM.SS-<name>`, using birth time in UTC truncated to seconds. Use the directory name or the file name without the `.job.yaml` suffix. For example: `2026.01.20-12.24.59-simulation`. An ID collision in `processing/` or `outbox/` is diagnosed without overwriting, merging, or consuming the submission in `inbox/`. Admit accepted projects in lexicographic ID order; same-second jobs sort by name. No counters or priorities.
+The ID is `YYYY.MM.DD-HH.MM.SS-<name>`, using birth time in UTC truncated to seconds. Use the directory name or the file name without the `.job.yaml` suffix. For example: `2026.01.20-12.24.59-simulation`. An ID collision with a processing job or a job queued for delivery leaves the submission in `inbox/`. Intake does not check the outbox. If an ID is already present there, delivery reports the conflict and preserves both the queued project and the existing outbox entry. Admit accepted projects in lexicographic ID order; same-second jobs sort by name. No counters or priorities.
 
-Validate before moving an accepted project to `processing/<id>/` by no-replace rename. Resolve and persist the immutable manifest before launching any task. Finish interrupted registration on restart. The accepted project never moves again: retries and completion preserve its path. Users must not edit shared inputs while a job is active.
+The inbox and outbox may be on separate filesystems. `processing/` and the worker’s private `.dirspool/` state must be on the same local filesystem. Claim each incoming submission by rename on the inbox filesystem, then stage it locally. Validate before committing the project to `processing/<id>/` by no-replace rename. Retire the claim only after the local commit is durable. Finish interrupted intake on restart without registering the same submission twice. Persist the resolved manifest before launching any task. The project path stays stable across attempts, not after execution finishes. Users must not edit shared inputs while a job is active.
 
-An invalid submission never runs. Publish `outbox/<id>/` with outcome `rejected`, a readable reason in `status.json`, and the original project in `project/`. For a standalone file, preserve the submitted file as `project/job.yaml`. Report the reason and saved location to the user. Reject any submission containing a preexisting `.dirspool` entry; do not read or replace that entry. A committed rejection no longer occupies `inbox/` and does not create a project in `processing/`.
+Mount these filesystems at `SPOOL/inbox` and `SPOOL/outbox` before starting the worker; do not unmount or replace them during use or recovery. Use a single spool owner for each inbox and outbox. The filesystems must support no-replace rename and durable file and directory updates; the inbox must report birth times. Keep transfer staging on the destination filesystem. Transfers preserve regular file contents, permission bits and modification times, directory permissions and modification times, and symbolic link targets. They do not preserve inode identity, hard-link relationships, owners, ACLs or extended attributes. Special files and mounts nested inside projects are not transferable.
+
+An invalid submission never runs. Queue its project for delivery, then deliver it to `outbox/<id>/` with outcome `rejected`, a readable reason in `status.json`, and the submitted project in `project/`. For a standalone file, preserve the submitted file as `project/job.yaml`. Report the reason and queued location. Reject any submission containing a preexisting `.dirspool` entry; do not read or replace that entry. Retire the inbox claim after the local outtake handoff is durable. A rejected project never enters `processing/`.
 
 ## 4. Job definition
 
@@ -162,8 +166,8 @@ The job lifecycle has three states:
 | State | Meaning |
 | --- | --- |
 | `pending` | No attempt intent has been saved and there is no completed outcome. A project can be pending in `processing/` while waiting for capacity. |
-| `in_progress` | An attempt intent has been saved, but the outcome is not yet published. This includes periods with no running attempts, such as a retry delay or blocked cleanup. |
-| `completed` | The outcome has been committed in `outbox/`. A rejection goes directly from pending to completed without an attempt. |
+| `in_progress` | An attempt intent has been saved or the project is in local outtake, but the outcome is not yet published. This includes retry delays, blocked cleanup, and delivery retries. |
+| `completed` | The outcome has been committed in `outbox/`. A rejection is delivered without an attempt. |
 
 Task states are `queued`, `running`, `retry-wait`, `blocked`, `succeeded`, `failed`, and `cancelled`. An unfinished job's `processing/<id>/.dirspool/status.json` contains its lifecycle state and counts by task state. One failed task does not stop other matrix tasks. An accepted job is ready to publish when every task is terminal. Its outcome is `succeeded` if all tasks succeeded, `cancelled` if any task was cancelled, and `failed` otherwise. The outbox records `job_id`, `state: completed`, `outcome`, task counts when applicable, and a message when relevant. Do not write a separate completed job status in `processing/`.
 
@@ -173,11 +177,11 @@ Attempts are historical records. `timeout` is a nonnegative wall-clock duration 
 
 SIGINT and SIGTERM stop admission and interrupt running attempts. The worker confirms cleanup, saves results, and exits nonzero; pending tasks remain queued. Unverifiable cleanup blocks a task rather than making it eligible to retry.
 
-`dirspool cancel SPOOL JOB_ID` saves a durable request in `processing/<id>/.dirspool/cancel.json` without requiring a running worker. The receipt acknowledges the saved request, not stopped processes. Repeated requests are harmless; an already-published outcome is unchanged.
+`dirspool cancel SPOOL JOB_ID` saves a durable request in `processing/<id>/.dirspool/cancel.json` without requiring a running worker. The receipt acknowledges the saved request, not stopped processes. Repeated requests are harmless; a job that has already finished execution cannot be cancelled, including while it awaits delivery.
 
 When the worker observes the request, queued tasks and delayed retries become `cancelled` without a new attempt. A running attempt stopped by the request records `reason: cancelled` after confirmed cleanup; it is not retried. Finished attempts keep their own outcomes. If no remaining work is cancelled, the job keeps its normal outcome. A blocked task prevents outbox publication even when other tasks were cancelled. Jobs not yet in `processing/` cannot be cancelled by this command.
 
-`dirspool retry SPOOL JOB_ID` accepts a completed job from `outbox/`, regardless of whether it succeeded, failed, or was cancelled. A rejection has no runnable project and is not eligible. Copy the linked project's current files, including `job.yaml` unchanged, but omit the project-root `.dirspool/`. Submit the complete copy to `inbox/` by atomic rename under a new name. The original project and its outbox entry are unchanged.
+`dirspool retry SPOOL JOB_ID` accepts a completed job from `outbox/`, regardless of whether it succeeded, failed, or was cancelled. A rejection has no runnable project and is not eligible. Copy the outbox project's current files, including `job.yaml` unchanged, but omit the project-root `.dirspool/`. Stage the copy on the inbox filesystem and submit it by atomic rename under a new name. The original project and its outbox entry are unchanged.
 
 Manual retry requires no running worker. The new submission goes through normal intake, gets a new job ID, and runs the entire job with fresh work directories and its own retry budget. There is no task selection or checkpoint resume. Hold, pause, dependencies, and preparation/finalization hooks are out of scope for now.
 
@@ -191,9 +195,13 @@ For cgroup v2, write the intent before creating the attempt cgroup. Persist the 
 
 An abrupt crash does not stop cgroup workloads immediately. On restart, run a recovery pass under the spool lock before intake or admission. To reclaim an unfinished cgroup, restart with `--backend=cgroupv2` and the original cgroup parent. Reclaim it only when its saved identity matches. Confirm the workload stopped, record an `interrupted` result without guessing an exit status, then apply the normal retry policy. Leave an attempt blocked when its identity or cleanup cannot be verified; this includes unfinished POSIX attempts and older path-only cgroup intents. Never signal an unverified PID or cgroup. Continue recovering other verifiable workloads even after encountering a blocker; if any remain, exit nonzero without accepting submissions or starting attempts.
 
-The no-replace atomic rename into `outbox/<id>/` is the completion commit. An entry must be complete when it becomes visible. For accepted jobs the `project` link points to `../../processing/<id>`; for rejections `project/` contains the original submission.
+Once execution is settled, the worker moves the entire project into its private queue at `.dirspool/outtake/<id>/project/` by atomic rename under the spool lock. That queue holds the project and its outcome until delivery. It is not a second completion record, and its jobs use no task reservations.
 
-If interrupted before publication, finish the outstanding commit on restart without rerunning recorded attempts. A rejected project already removed from `inbox/` must still be recoverable and published with its reason. Leave committed outbox entries alone; there is no second completion flag. The worker does not delete user data automatically.
+Delivery copies the project, including outputs, logs and metadata, into hidden staging on the outbox filesystem. The no-replace atomic rename into `outbox/<id>/` is the completion commit. `project/` is a directory, not a link. Retire the local outtake entry only after the commit is durable. A conflict must not overwrite an existing entry or remove the source.
+
+Delivery failures leave the project in outtake and do not stop admission, running tasks, or delivery of other jobs. New jobs can be accepted and run even when the outbox is inaccessible. A continuous worker reports the failure and retries delivery periodically. `--until-empty` attempts each queued delivery, drains the other work, and exits nonzero if any delivery failed. Fix a transient problem such as a full outbox and let the worker retry. For a permanent problem, stop the worker and repair the outtake project or move the entire outtake entry aside to preserve it. Do not move or delete an outbox entry while its local outtake entry remains; removing it early can cause redelivery.
+
+Shutdown can defer delivery but must preserve settled attempt records. On restart, resume outtake delivery without rerunning any settled job. If the completion is already committed, verify it belongs to the queued delivery and finish retiring the local copy. A partially removed retired copy is never used for delivery. Older symlink-based completions remain readable and retain their local targets. If an upgrade finds an unfinished publication staged by an older worker, finish it with that version before upgrading.
 
 ## 11. Acceptance tests
 
@@ -203,9 +211,10 @@ If interrupted before publication, finish the outstanding commit on restart with
 - A continuous worker started on an empty spool handles successive submissions after going idle, holds the lock while waiting, and honors shutdown. `--until-empty` exits when the spool is drained.
 - Status reports inbox submissions, unfinished work, and committed outcomes without changing the spool or interfering with a running worker. A finished attempt without an outbox entry is not reported as a completed job.
 - Partially uploaded staging projects never execute; atomic submission works while scheduler is stopped.
-- Birth-time IDs, same-second name ordering, no-overwrite collisions, and stable accepted project paths across retries and after completion.
-- `pending` and `in_progress` never appear in the outbox. Success and terminal failure publish complete entries with relative project links; rejected submissions leave the inbox and retain their original files and a readable reason.
-- A restart after a durable result or interrupted rejection transfer finishes publication without rerunning the attempt or rewriting committed outbox entries. A publication error prevents a successful drain.
+- Birth-time IDs, same-second name ordering, no-overwrite collisions, and stable accepted project paths across attempts.
+- `pending` and `in_progress` never appear in the outbox. Terminal jobs publish their entire project and leave `processing/`; rejected submissions leave the inbox and retain their original files and a readable reason.
+- Intake, completion, and manual retry work across separate filesystems. Interrupted transfers finish without exposing partial projects or running the same job twice.
+- A restart after a durable result or interrupted rejection transfer finishes delivery without rerunning attempts or rewriting committed outbox entries. One failed delivery leaves its local outtake entry intact without blocking unrelated work, and prevents a successful one-shot drain.
 - Matrix Cartesian product, selector AND/OR semantics, exclusions winning, no inclusions, invalid selectors, zero-result rejection, deterministic IDs and environment injection.
 - Multiple tasks share inputs but write independent work directories; automatic retry preserves work files and separates logs.
 - Manual retry copies a completed job back to the inbox without worker state, reruns the full matrix, and leaves original results intact. An unpublished job, a rejection, or a failed copy cannot produce a submission.

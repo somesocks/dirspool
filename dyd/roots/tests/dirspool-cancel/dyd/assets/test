@@ -43,7 +43,7 @@ case "$X:$DIRSPOOL_ATTEMPT" in
 esac
 SH
 cat > "$other/job.yaml" <<'YAML'
-command: [sh, -c, 'set -e; set -- "$DIRSPOOL_PROJECT_DIR"/../*-a-matrix/.dirspool/tasks/X=2; test -s "$1/attempts/0001/result.json"; if kill -0 "$(cat "$1/work/child.pid")" 2>/dev/null; then exit 23; fi; echo ran-after-cleanup']
+command: [sh, -c, 'pid=; for box in .dirspool/outtake outbox; do set -- "$DIRSPOOL_PROJECT_DIR"/../../"$box"/*-a-matrix/project/.dirspool/tasks/X=2; if pid=$(cat "$1/work/child.pid" 2>/dev/null) && test -s "$1/attempts/0001/result.json"; then break; fi; pid=; done; test -n "$pid" || exit 22; if kill -0 "$pid" 2>/dev/null; then exit 23; fi; echo ran-after-cleanup']
 YAML
 mv "$matrix" "$spool/inbox/a-matrix"
 mv "$other" "$spool/inbox/b-other"
@@ -72,6 +72,8 @@ wait "$worker" || status=$?
 worker=
 [ "$status" -eq 0 ] || fail "worker did not drain; exited with status $status"
 completion="$spool/outbox/$id/status.json"
+tasks="$spool/outbox/$id/project/.dirspool/tasks"
+first_result="$tasks/X=1/attempts/0001/result.json"
 grep -Eq '"state"[[:space:]]*:[[:space:]]*"completed"' "$completion" || fail 'job not completed'
 grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"cancelled"' "$completion" || fail 'job outcome not cancelled'
 grep -Eq '"cancelled"[[:space:]]*:[[:space:]]*2' "$completion" || fail 'expected two cancelled tasks'
@@ -82,12 +84,12 @@ grep -Eq '"reason"[[:space:]]*:[[:space:]]*"cancelled"' "$second_result" || fail
 [ ! -e "$tasks/X=2/attempts/0002" ] || fail 'cancelled attempt retried'
 grep -Eq '"state"[[:space:]]*:[[:space:]]*"cancelled"' "$tasks/X=3/status.json" || fail 'queued task was not cancelled'
 [ ! -e "$tasks/X=3/attempts" ] || fail 'queued task was launched'
-set -- "$spool/processing/"*-b-other
-grep -Fxq 'ran-after-cleanup' "$1/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'unrelated job did not run after cleanup'
+set -- "$spool/outbox/"*-b-other
+grep -Fxq 'ran-after-cleanup' "$1/project/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'unrelated job did not run after cleanup'
 
 cp "$completion" "$root/committed.json"
 receipt=$("$bin" cancel "$spool" "$id") || fail 'repeated cancellation failed'
-printf '%s\n' "$receipt" | grep -Fq 'already completed' || fail 'repeated request did not report completed job'
+printf '%s\n' "$receipt" | grep -Fq 'already finished' || fail 'repeated request did not report finished job'
 "$bin" run "$spool" --backend=posix --until-empty || fail 'restarting with a cancelled completion failed'
 cmp -s "$completion" "$root/committed.json" || fail 'cancel or restart changed a committed outcome'
 

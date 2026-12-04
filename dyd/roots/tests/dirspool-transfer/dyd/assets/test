@@ -1,0 +1,90 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Spool transfer E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+case "${1:-}" in ''|--cross-mounts) ;; *) fail 'expected --cross-mounts or no arguments' ;; esac
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-transfer.XXXXXXXX")
+spool="$root/spool"
+worker=
+inbox_mounted=
+outbox_mounted=
+cleanup() {
+    if [ -n "$worker" ]; then
+        kill -TERM "$worker" 2>/dev/null || :
+        wait "$worker" 2>/dev/null || :
+    fi
+    [ -z "$inbox_mounted" ] || umount "$spool/inbox"
+    [ -z "$outbox_mounted" ] || umount "$spool/outbox"
+    rm -rf "$root"
+}
+trap cleanup 0
+mkdir -p "$spool/inbox" "$spool/outbox"
+if [ "${1:-}" = --cross-mounts ]; then
+    mount -t tmpfs -o size=8m none "$spool/inbox"
+    inbox_mounted=yes
+    mount -t tmpfs -o size=8m none "$spool/outbox"
+    outbox_mounted=yes
+fi
+export TRANSFER_TEST_ROOT="$root"
+mkdir "$spool/inbox/example"
+cat > "$spool/inbox/example/job.yaml" <<'YAML'
+command:
+  - sh
+  - -c
+  - 'echo run >> "$TRANSFER_TEST_ROOT/runs"; touch "$TRANSFER_TEST_ROOT/ready"; while [ ! -f "$TRANSFER_TEST_ROOT/release" ]; do sleep 0.05; done; echo output > result.txt'
+YAML
+printf '%s\n' 'command: []' > "$spool/inbox/rejected.job.yaml"
+dirspool run "$spool" --until-empty --max-tasks=1 --max-memory=1GiB > "$root/initial.log" 2>&1 &
+worker=$!
+checks=0
+while [ ! -f "$root/ready" ]; do
+    kill -0 "$worker" 2>/dev/null || { grep . "$root/initial.log" >&2; fail 'worker stopped before claiming the job'; }
+    checks=$((checks + 1))
+    [ "$checks" -lt 100 ] || fail 'job did not start'
+    sleep 0.05
+done
+set -- "$spool/processing/"*-example
+job=$1
+id=${job##*/}
+[ -f "$job/job.yaml" ] && [ ! -e "$spool/inbox/example" ] || fail 'worker did not transfer the submission to processing'
+[ ! -e "$spool/outbox/$id" ] || fail 'partial completion was visible'
+# Block the final commit after execution. Removing this foreign entry must
+# let restart finish the saved attempt's publication without running it again.
+mkdir "$spool/outbox/$id"
+printf '%s\n' foreign > "$spool/outbox/$id/foreign"
+printf '%s\n' 'command: [echo, later]' > "$spool/inbox/.later.tmp"
+mv "$spool/inbox/.later.tmp" "$spool/inbox/later.job.yaml"
+touch "$root/release"
+if wait "$worker"; then
+    worker=
+    fail 'worker overwrote a conflicting outbox entry'
+fi
+worker=
+grep -Fq 'job ID collision' "$root/initial.log" || fail 'missing outbox collision diagnostic'
+grep -Fxq foreign "$spool/outbox/$id/foreign" || fail 'worker modified conflicting entry'
+[ ! -e "$job" ] || fail 'worker left the finished job in processing'
+[ ! -e "$spool/outtake" ] || fail 'worker created a public outtake directory'
+grep -Fxq output "$spool/.dirspool/outtake/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'private outtake is missing output'
+dirspool status "$spool" > "$root/status"
+grep -F ".dirspool/outtake/$id" "$root/status" | grep -Fq 'awaiting outbox delivery' || fail 'status does not show the blocked delivery'
+set -- "$spool/outbox/"*-later
+grep -Fxq later "$1/project/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'blocked delivery prevented an unrelated job from finishing'
+rm "$spool/outbox/$id/foreign"
+rmdir "$spool/outbox/$id"
+dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'restart did not deliver the completed project'
+[ ! -e "$spool/.dirspool/outtake/$id" ] || fail 'worker left a copy in private outtake'
+[ -d "$spool/outbox/$id/project" ] && [ ! -L "$spool/outbox/$id/project" ] || fail 'outbox does not own the project'
+grep -Fxq output "$spool/outbox/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'outbox is missing output'
+[ "$(wc -l < "$root/runs")" -eq 1 ] || fail 'restart reran the job'
+set -- "$spool/outbox/"*-rejected
+[ "$#" -eq 1 ] && grep -Fxq 'command: []' "$1/project/job.yaml" || fail 'rejected file was not preserved'
+
+dirspool retry "$spool" "$id" || fail 'manual retry could not resubmit from the outbox'
+dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'worker failed to run manual retry'
+[ "$(wc -l < "$root/runs")" -eq 2 ] || fail 'manual retry did not execute exactly once'
+[ -z "$(ls "$spool/processing")" ] || fail 'a delivered project remains in processing'
+printf '%s\n' 'Dirspool spool transfer E2E passed'

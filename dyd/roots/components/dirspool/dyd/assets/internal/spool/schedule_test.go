@@ -151,7 +151,7 @@ func TestAlreadyRegisteredJobWaitsForSuitableLimits(t *testing.T) {
 	if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, complete); err != nil {
 		t.Fatal(err)
 	}
-	readRecord(t, filepath.Join(p.task, "status.json"), &got)
+	readRecord(t, filepath.Join(archivedTask(p).task, "status.json"), &got)
 	if got.State != "succeeded" {
 		t.Fatalf("status = %+v; want succeeded", got)
 	}

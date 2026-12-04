@@ -39,12 +39,12 @@ mv "$project" "$spool/inbox/sweep"
 # Job and matrix variables must override the worker environment.
 export GREETING=wrong MODE=wrong SEED=wrong
 dirspool run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain matrix'
-set -- "$spool/processing/"*-sweep
-job=$1
+set -- "$spool/outbox/"*-sweep
+job="$1/project"
 meta="$job/.dirspool"
 [ -s "$meta/manifest.json" ] || fail 'matrix manifest is missing'
 cp "$meta/manifest.json" "$spool/resolved.json"
-completion="$spool/outbox/${job##*/}/status.json"
+completion="$1/status.json"
 grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$completion" || fail 'job outcome is not failed'
 grep -Fq '1 of 3 tasks failed' "$completion" || fail 'job does not report completion with one failed task'
 cp "$completion" "$spool/completion.json"

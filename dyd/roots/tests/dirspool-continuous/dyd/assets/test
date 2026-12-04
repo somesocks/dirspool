@@ -56,7 +56,7 @@ has_outcome() {
 
 "$bin" run "$spool" --backend=posix --max-tasks 1 --max-cpu 1 --max-memory 1GiB > "$root/worker.log" 2>&1 &
 worker=$!
-wait_for 'empty spool startup' test -d "$spool/outbox"
+wait_for 'empty spool startup' test -d "$spool/processing"
 expect_locked
 
 submit first 'command: [echo, first]'

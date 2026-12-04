@@ -126,7 +126,7 @@ func runCancel(args []string, stdout, stderr io.Writer) int {
 	if saved {
 		fmt.Fprintf(stdout, "Cancellation request saved for %q.\n", id)
 	} else {
-		fmt.Fprintf(stdout, "Job %q already completed.\n", id)
+		fmt.Fprintf(stdout, "Job %q already finished.\n", id)
 	}
 	return 0
 }

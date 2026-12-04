@@ -21,16 +21,25 @@ func validJobID(id string) bool {
 }
 
 // RequestCancellation durably records a request without taking the worker
-// lock. A false result with no error means the job already completed.
+// lock. A false result with no error means execution already finished.
 func RequestCancellation(root, id string) (bool, error) {
 	if !validJobID(id) {
 		return false, fmt.Errorf("invalid job ID %q", id)
 	}
 	l := layoutAt(root)
+	if ready, err := existingDir(filepath.Join(l.deliveryDir(id), "project")); ready || err != nil {
+		return false, err
+	}
 	p := newProject(l.processing, id)
 	for _, dir := range []string{l.processing, p.dir} {
 		info, err := os.Lstat(dir)
 		if errors.Is(err, os.ErrNotExist) {
+			if ready, err := existingDir(filepath.Join(l.deliveryDir(id), "project")); ready || err != nil {
+				return false, err
+			}
+			if complete, err := l.completionPublished(id); complete || err != nil {
+				return false, err
+			}
 			return false, fmt.Errorf("job %q not found in processing/", id)
 		}
 		if err != nil {
@@ -40,7 +49,7 @@ func RequestCancellation(root, id string) (bool, error) {
 			return false, fmt.Errorf("%s is not a directory", dir)
 		}
 	}
-	if complete, err := l.completionPublished(id); complete || err != nil {
+	if complete, err := l.legacyCompletion(p); complete || err != nil {
 		return false, err
 	}
 	if err := ensureDir(p.meta); err != nil {

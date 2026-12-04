@@ -138,6 +138,8 @@ if ! (run "$spool") > "$spool/restart.log" 2>&1; then
     grep . "$spool/restart.log" >&2
     fail 'restart did not recover and retry the orphaned attempt'
 fi
+task="$spool/outbox/${job##*/}/project/.dirspool/tasks/default"
+attempt="$task/attempts/0001"
 [ -f "$task/work/binding-at-launch" ] || fail 'command launched before identity was recorded'
 [ ! -e "$group" ] || fail 'old cgroup remained after recovery'
 test_parent=${group%/*}

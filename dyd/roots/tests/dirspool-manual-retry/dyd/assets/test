@@ -34,7 +34,8 @@ drain() {
 }
 
 check_run() (
-    job=$1
+    outbox=$1
+    job="$outbox/project"
     for seed in 1 2; do
         task="$job/.dirspool/tasks/SEED=$seed"
         grep -Fxq 'project input' "$task/work/checkpoint" || fail "seed $seed did not read the project input"
@@ -42,16 +43,15 @@ check_run() (
         [ "$#" -eq 1 ] && [ "${1##*/}" = 0001 ] || fail "expected one fresh attempt for seed $seed"
         grep -Fxq "fresh run for seed $seed" "$1/stdout.log" || fail "seed $seed did not run from scratch"
     done
-    outbox="$spool/outbox/${job##*/}"
     grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$outbox/status.json" || fail 'missing failed outcome from seed 2'
     grep -Eq '"succeeded"[[:space:]]*:[[:space:]]*1' "$outbox/status.json" || fail 'missing successful outcome from seed 1'
 )
 
 drain || fail 'first worker did not drain'
-set -- "$spool/processing/"*-sweep
-original=$1
-id=${original##*/}
-check_run "$original"
+set -- "$spool/outbox/"*-sweep
+id=${1##*/}
+original="$1/project"
+check_run "$1"
 cp "$spool/outbox/$id/status.json" "$root/original-status.json"
 cp "$original/.dirspool/tasks/SEED=2/attempts/0001/result.json" "$root/original-result.json"
 
@@ -66,8 +66,8 @@ cmp -s "$original/job.yaml" "$retry/job.yaml" || fail 'retry rewrote the job def
 [ -L "$retry/input" ] || fail 'retry did not preserve the input link'
 
 drain || fail 'second worker did not drain'
-set -- "$spool/processing/"*-"$retry_name"
-[ "$1" != "$original" ] || fail 'retry reused the original project path'
+set -- "$spool/outbox/"*-"$retry_name"
+[ "$1/project" != "$original" ] || fail 'retry reused the original project path'
 check_run "$1"
 cmp -s "$root/original-status.json" "$spool/outbox/$id/status.json" || fail 'retry changed original outbox entry'
 cmp -s "$root/original-result.json" "$original/.dirspool/tasks/SEED=2/attempts/0001/result.json" || fail 'retry changed original result'

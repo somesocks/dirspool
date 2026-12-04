@@ -58,14 +58,13 @@ mv "$bad" "$spool/inbox/reserved"
 dirspool run "$spool" --until-empty || fail 'worker did not exit successfully'
 
 id="$stamp-example"
-job="$spool/processing/$id"
-set -- "$spool/processing/"*
-[ "$#" -eq 1 ] && [ "$1" = "$job" ] && [ -d "$job" ] || fail "expected only the accepted project $job"
-[ -z "$(ls -A "$spool/inbox")" ] || fail 'drained submissions are still in inbox'
 completed="$spool/outbox/$id"
+job="$completed/project"
+[ -d "$job" ] && [ ! -L "$job" ] || fail 'outbox does not own the completed project'
+[ -z "$(ls "$spool/inbox")" ] || fail 'drained submissions are still in inbox'
+[ -z "$(ls "$spool/processing")" ] || fail 'completed project remains in processing'
 grep -Eq '"state"[[:space:]]*:[[:space:]]*"completed"' "$completed/status.json" || fail 'outbox entry is not completed'
 grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$completed/status.json" || fail 'outbox entry does not report success'
-[ "$(cd "$completed/project" && pwd -P)" = "$job" ] || fail 'outbox entry does not point to the stable project'
 [ ! -e "$job/.dirspool/status.json" ] || fail 'duplicate job status after completion'
 set -- "$spool/outbox/"*-reserved
 grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1/status.json" || fail 'reserved metadata was not rejected'

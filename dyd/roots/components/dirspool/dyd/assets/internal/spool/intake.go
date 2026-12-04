@@ -7,27 +7,8 @@ import (
 	"path/filepath"
 )
 
-// Move a standalone file before exposing its wrapper as a normal project.
-// The staging directory's name is the ID derived from the original file.
-func (w worker) stageJobFile(id, source string) (string, error) {
-	if err := ensureDir(w.intake); err != nil {
-		return "", err
-	}
-	staged := filepath.Join(w.intake, id)
-	if err := os.Mkdir(staged, 0755); err != nil {
-		return "", err
-	}
-	if err := syncDir(w.intake); err != nil {
-		return "", err
-	}
-	if err := renameNoReplace(source, filepath.Join(staged, "job.yaml")); err != nil {
-		return "", err
-	}
-	return staged, nil
-}
-
-// Resume a claimed file before reading new inbox entries. An empty wrapper
-// was never claimed and can be removed without touching the inbox.
+// Resume standalone files staged by earlier workers, after resuming any
+// current inbox claims. An empty legacy wrapper never held the source.
 func (w worker) resumeIntake(ctx context.Context) error {
 	if exists, err := existingDir(w.intake); err != nil || !exists {
 		return err
@@ -64,7 +45,7 @@ func (w worker) resumeIntake(ctx context.Context) error {
 		if err := w.checkJobID(id); err != nil {
 			return err
 		}
-		if err := w.registerProject(id, staged, "staged submission "+id); err != nil {
+		if err := w.registerLegacyFile(ctx, id); err != nil {
 			return fmt.Errorf("register %s: %w", id, err)
 		}
 	}

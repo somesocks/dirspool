@@ -56,6 +56,10 @@ func (l layout) statusRows() ([]statusRow, error) {
 	if err != nil {
 		return nil, err
 	}
+	claims, err := readOptionalDir(l.claims)
+	if err != nil {
+		return nil, err
+	}
 	intake, err := readOptionalDir(l.intake)
 	if err != nil {
 		return nil, err
@@ -64,45 +68,86 @@ func (l layout) statusRows() ([]statusRow, error) {
 	if err != nil {
 		return nil, err
 	}
+	outtake, err := readOptionalDir(l.outtake)
+	if err != nil {
+		return nil, err
+	}
 	outbox, err := readOptionalDir(l.outbox)
 	if err != nil {
 		return nil, err
 	}
 	var rows []statusRow
-	completed := make(map[string]bool)
-	for _, entry := range outbox {
-		if !entry.IsDir() {
+	known := make(map[string]bool)
+	for _, entry := range outtake {
+		id := entry.Name()
+		if !entry.IsDir() || id == metadataDir {
 			continue
 		}
-		row, found, err := l.inspectCompletion(entry.Name())
+		row, found, err := l.inspectDeliveryOrCompletion(id)
 		if err != nil {
 			return nil, err
 		}
 		if found {
-			completed[entry.Name()] = true
+			known[id] = true
+			rows = append(rows, row)
+		}
+	}
+	for _, entry := range outbox {
+		id := entry.Name()
+		if !entry.IsDir() || id == metadataDir || known[id] {
+			continue
+		}
+		row, found, err := l.inspectCompletion(id)
+		if err != nil {
+			return nil, err
+		}
+		if found {
+			known[id] = true
 			rows = append(rows, row)
 		}
 	}
 	for _, entry := range processing {
 		id := entry.Name()
-		if !entry.IsDir() || completed[id] {
+		if !entry.IsDir() || known[id] {
 			continue
 		}
 		row, liveErr := newProject(l.processing, id).inspectStatus()
-		// Publication can win during the scan, including after removal of
-		// the live status. Prefer the committed outbox entry if observed.
-		if done, found, err := l.inspectCompletion(id); err != nil {
+		// Prefer the most advanced state observed during the unlocked scan.
+		if advanced, found, err := l.inspectDeliveryOrCompletion(id); err != nil {
 			return nil, err
 		} else if found {
-			row = done
+			row = advanced
 		} else if liveErr != nil {
 			return nil, liveErr
 		}
+		known[id] = true
 		rows = append(rows, row)
+	}
+	for _, entry := range claims {
+		id := entry.Name()
+		if !entry.IsDir() || known[id] {
+			continue
+		}
+		dir := filepath.Join(l.claims, id)
+		var claim inboxClaim
+		if err := readJSON(filepath.Join(dir, "claim.json"), &claim); errors.Is(err, os.ErrNotExist) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		if present, err := entryExists(claim.payload(dir)); err != nil {
+			return nil, err
+		} else if present {
+			known[id] = true
+			rows = append(rows, statusRow{
+				jobStatus: jobStatus{JobID: id, State: "pending"},
+				path:      filepath.Join("inbox", metadataDir, "claims", id), hint: "awaiting intake",
+			})
+		}
 	}
 	for _, entry := range intake {
 		id := entry.Name()
-		if !entry.IsDir() || completed[id] {
+		if !entry.IsDir() || known[id] {
 			continue
 		}
 		// An empty wrapper has not claimed a file yet. A populated wrapper
@@ -119,7 +164,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 		}
 	}
 	for _, entry := range inbox {
-		if _, ok := submissionName(entry.Name(), entry.Type()); !ok {
+		if _, ok := submissionName(entry.Name(), entry.Type()); !ok || entry.Name() == metadataDir {
 			continue
 		}
 		// Intake may already have moved a submission seen in the first scan.
@@ -148,6 +193,33 @@ func readOptionalDir(path string) ([]os.DirEntry, error) {
 	return entries, err
 }
 
+func (l layout) inspectDeliveryOrCompletion(id string) (statusRow, bool, error) {
+	delivery, ready, err := l.inspectDelivery(id)
+	if err != nil {
+		return statusRow{}, false, err
+	}
+	done, published, err := l.inspectCompletion(id)
+	if ready && (!published || done.TransferID != delivery.TransferID) {
+		// A foreign outbox entry may be the reason this delivery is blocked.
+		return delivery, true, nil
+	}
+	return done, published, err
+}
+
+func (l layout) inspectDelivery(id string) (statusRow, bool, error) {
+	if exists, err := existingDir(filepath.Join(l.deliveryDir(id), "project")); err != nil || !exists {
+		return statusRow{}, false, err
+	}
+	r, err := l.deliveryRecord(id)
+	if errors.Is(err, os.ErrNotExist) {
+		return statusRow{}, false, nil // The worker may have retired it during the scan.
+	}
+	if err != nil {
+		return statusRow{}, false, err
+	}
+	return statusRow{jobStatus: r, path: deliveryPath(id), hint: "awaiting outbox delivery"}, true, nil
+}
+
 func (l layout) inspectCompletion(id string) (statusRow, bool, error) {
 	dir := filepath.Join(l.outbox, id)
 	if exists, err := entryExists(dir); err != nil || !exists {
@@ -156,6 +228,11 @@ func (l layout) inspectCompletion(id string) (statusRow, bool, error) {
 	var record jobStatus
 	path := filepath.Join(dir, "status.json")
 	if err := readJSON(path, &record); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if stillPresent, statErr := entryExists(dir); statErr == nil && !stillPresent {
+				return statusRow{}, false, nil
+			}
+		}
 		return statusRow{}, false, err
 	}
 	if record.JobID != id || record.State != "completed" || (!acceptedOutcome(record.Outcome) && record.Outcome != "rejected") {

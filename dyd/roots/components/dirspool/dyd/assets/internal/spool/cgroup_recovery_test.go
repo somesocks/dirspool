@@ -97,7 +97,7 @@ func TestCgroupRecoveryRecords(t *testing.T) {
 				t.Fatal(err)
 			}
 			var saved result
-			readRecord(t, resultPath, &saved)
+			readRecord(t, filepath.Join(archivedTask(p).attempt, "result.json"), &saved)
 			if saved.Reason != "interrupted" || saved.State != "failed" || saved.ExitCode != nil || saved.Signal != "" {
 				t.Fatalf("unexpected recovered result: %+v", saved)
 			}

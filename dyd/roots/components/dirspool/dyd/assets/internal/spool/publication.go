@@ -1,0 +1,212 @@
+package spool
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+)
+
+func (l layout) deliveryDir(id string) string { return filepath.Join(l.outtake, id) }
+
+func deliveryPath(id string) string { return filepath.Join(metadataDir, outtakeDir, id) }
+
+func (l layout) deliveryRecord(id string) (jobStatus, error) {
+	var r jobStatus
+	if err := readJSON(filepath.Join(l.deliveryDir(id), "delivery.json"), &r); err != nil {
+		return r, err
+	}
+	if r.JobID != id || !validJobID(r.TransferID) || r.State != "in_progress" || (!acceptedOutcome(r.Outcome) && r.Outcome != "rejected") {
+		return r, fmt.Errorf("invalid outtake record for %s", id)
+	}
+	return r, nil
+}
+
+// The project rename is the local handoff. Until it happens, the source is
+// still the authority; the empty wrapper can be discarded after a crash.
+func (l layout) queueDelivery(ctx context.Context, r jobStatus) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	parent := l.processing
+	if r.Outcome == "rejected" {
+		parent = l.intake
+	}
+	if r.TransferID == "" {
+		r.TransferID = rand.Text()
+	}
+	dir := l.deliveryDir(r.JobID)
+	if err := os.Mkdir(dir, 0755); err != nil {
+		return err
+	}
+	if err := syncDir(l.outtake); err != nil {
+		return err
+	}
+	r.State = "in_progress" // Only the outbox commit means completed.
+	if err := writeJSON(filepath.Join(dir, "delivery.json"), r); err != nil {
+		return err
+	}
+	if err := renameNoReplace(filepath.Join(parent, r.JobID), filepath.Join(dir, "project")); err != nil {
+		return fmt.Errorf("move project into local outtake: %w", err)
+	}
+	return errors.Join(syncDir(dir), syncDir(parent))
+}
+
+func (w worker) recoverOuttake() error {
+	legacy := filepath.Join(w.meta, "publication")
+	if present, err := entryExists(legacy); err != nil {
+		return err
+	} else if present {
+		return errors.New("unfinished legacy outbox publication; finish it with the previous version before upgrading")
+	}
+	entries, err := os.ReadDir(w.outtake)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Name() == metadataDir {
+			continue
+		}
+		dir := w.deliveryDir(entry.Name())
+		if !entry.IsDir() || !validJobID(entry.Name()) {
+			return fmt.Errorf("invalid local outtake entry %s", dir)
+		}
+		if present, err := existingDir(filepath.Join(dir, "project")); err != nil {
+			return err
+		} else if !present {
+			if err := removeCopiedTree(dir); err != nil {
+				return err
+			}
+		} else if err := syncDir(dir); err != nil {
+			return err
+		}
+	}
+	if err := syncDir(w.outtake); err != nil {
+		return err
+	}
+	if err := syncDir(w.processing); err != nil {
+		return err
+	}
+	if present, err := existingDir(w.intake); err != nil {
+		return err
+	} else if present {
+		if err := syncDir(w.intake); err != nil {
+			return err
+		}
+	}
+	if present, err := existingDir(w.retiredOuttake); err != nil || !present {
+		return err
+	}
+	retired, err := os.ReadDir(w.retiredOuttake)
+	if err != nil || len(retired) == 0 {
+		return err
+	}
+	if err := syncDir(w.retiredOuttake); err != nil {
+		return err
+	}
+	for _, entry := range retired {
+		if err := w.removeRetiredDelivery(filepath.Join(w.retiredOuttake, entry.Name())); err != nil {
+			fmt.Fprintf(w.diagnostics, "warning: clean retired outtake %s: %v\n", entry.Name(), err)
+		}
+	}
+	return nil
+}
+
+func (l layout) deliver(ctx context.Context, id string) error {
+	r, err := l.deliveryRecord(id)
+	if err != nil {
+		return err
+	}
+	// Outbox availability matters only to delivery, not to local intake.
+	if err := ensureDir(l.outbox); err != nil {
+		return err
+	}
+	r.State = "completed"
+	final := filepath.Join(l.outbox, id)
+	stage := filepath.Join(l.outboxStage, r.TransferID)
+	committed, err := publishedTransfer(final, r)
+	if err != nil {
+		return err
+	}
+	if !committed {
+		if err := l.copyToOutbox(ctx, stage, r); err != nil {
+			return errors.Join(err, removeCopiedTree(stage))
+		}
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, removeCopiedTree(stage))
+		}
+		if err := renameNoReplace(stage, final); err != nil {
+			return errors.Join(fmt.Errorf("publish outbox/%s: %w", id, err), removeCopiedTree(stage))
+		}
+	}
+	if err := errors.Join(syncDir(l.outbox), syncDir(l.outboxStage)); err != nil {
+		return err
+	}
+	// Rename the queue entry before deleting any bytes. Restart must never
+	// mistake a partial removal for a project that still needs delivery.
+	if err := ensureDir(l.retiredOuttake); err != nil {
+		return err
+	}
+	retired := filepath.Join(l.retiredOuttake, r.TransferID)
+	if err := renameNoReplace(l.deliveryDir(id), retired); err != nil {
+		return err
+	}
+	if err := errors.Join(syncDir(l.retiredOuttake), syncDir(l.outtake)); err != nil {
+		return err
+	}
+	return l.removeRetiredDelivery(retired)
+}
+
+func (l layout) removeRetiredDelivery(path string) error {
+	if err := removeCopiedTree(path); err != nil {
+		return err
+	}
+	return syncDir(l.retiredOuttake)
+}
+
+func publishedTransfer(final string, r jobStatus) (bool, error) {
+	if present, err := existingDir(final); err != nil || !present {
+		return false, err
+	}
+	var have jobStatus
+	var verifyErr error
+	if err := readJSON(filepath.Join(final, "status.json"), &have); err != nil || have.JobID != r.JobID || have.State != r.State || have.Outcome != r.Outcome || have.TransferID != r.TransferID {
+		verifyErr = fmt.Errorf("publish outbox/%s: job ID collision", r.JobID)
+	} else if exists, err := existingDir(filepath.Join(final, "project")); err != nil || !exists {
+		verifyErr = errors.Join(fmt.Errorf("publish outbox/%s: committed project is missing or invalid", r.JobID), err)
+	}
+	if verifyErr != nil {
+		// A consumer may have removed the entry. Republish only from the
+		// intact queue item, never from a partially deleted retired copy.
+		if stillPresent, err := entryExists(final); err != nil || stillPresent {
+			return false, errors.Join(verifyErr, err)
+		}
+		return false, nil
+	}
+	return true, nil
+}
+
+func (l layout) copyToOutbox(ctx context.Context, stage string, r jobStatus) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := ensureDir(filepath.Dir(l.outboxStage)); err != nil {
+		return err
+	}
+	if err := ensureDir(l.outboxStage); err != nil {
+		return err
+	}
+	if err := removeCopiedTree(stage); err != nil {
+		return err
+	}
+	if err := ensureDir(stage); err != nil {
+		return err
+	}
+	source := filepath.Join(l.deliveryDir(r.JobID), "project")
+	if err := copyProject(ctx, source, filepath.Join(stage, "project"), false); err != nil {
+		return fmt.Errorf("copy project to outbox: %w", err)
+	}
+	return writeJSON(filepath.Join(stage, "status.json"), r)
+}

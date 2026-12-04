@@ -48,8 +48,8 @@ mv "$hangs" "$spool/inbox/a-hangs"
 mv "$quick" "$spool/inbox/b-quick"
 dirspool run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain'
 
-set -- "$spool/processing/"*-a-hangs
-meta="$1/.dirspool"
+set -- "$spool/outbox/"*-a-hangs
+meta="$1/project/.dirspool"
 grep -Eq '"timeout_ns"[[:space:]]*:[[:space:]]*1000000000([[:space:],}]|$)' "$meta/manifest.json" || fail 'timeout was not resolved into the manifest'
 attempts="$meta/tasks/default/attempts"
 set -- "$attempts/"*
@@ -62,8 +62,8 @@ grep -Eq '"signal"[[:space:]]*:[[:space:]]*"killed"' "$first/result.json" || fai
 grep -Fxq 'resumed from checkpoint after cleanup' "$second/stdout.log" || fail 'retry did not resume after group cleanup'
 grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$second/result.json" || fail 'retry did not succeed'
 
-set -- "$spool/processing/"*-b-quick
-quick_attempt="$1/.dirspool/tasks/default/attempts/0001"
+set -- "$spool/outbox/"*-b-quick
+quick_attempt="$1/project/.dirspool/tasks/default/attempts/0001"
 grep -Fxq 'ran-after-queueing' "$quick_attempt/stdout.log" || fail 'queued task did not get its own runtime allowance'
 grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$quick_attempt/result.json" || fail 'queued task did not succeed'
 

@@ -14,7 +14,10 @@ import (
 	"dirspool/internal/resources"
 )
 
-const reconcileInterval = 250 * time.Millisecond
+const (
+	reconcileInterval     = 250 * time.Millisecond
+	deliveryRetryInterval = 5 * time.Second
+)
 
 type queue struct {
 	seen map[string]bool
@@ -106,11 +109,45 @@ type completion struct {
 	err  error
 }
 
+type deliveryResult struct {
+	id  string
+	err error
+}
+
+type deliveryFailure struct {
+	err     error
+	retryAt time.Time
+}
+
+func (l layout) nextDelivery(failures map[string]deliveryFailure, untilEmpty bool) (string, error) {
+	entries, err := os.ReadDir(l.outtake)
+	if err != nil {
+		return "", err
+	}
+	at := now()
+	for _, entry := range entries {
+		id := entry.Name()
+		if id == metadataDir {
+			continue
+		}
+		if !entry.IsDir() || !validJobID(id) {
+			return "", fmt.Errorf("invalid local outtake entry %s", id)
+		}
+		if failed, ok := failures[id]; !ok || (!untilEmpty && !at.Before(failed.retryAt)) {
+			return id, nil
+		}
+	}
+	return "", nil
+}
+
 // schedule is the only owner of queue admission and capacity. Each attempt
 // reports completion only after backend cleanup and persistence have finished.
 func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	if err := w.resumeClaims(ctx); err != nil {
+		return fmt.Errorf("resume inbox transfer: %w", err)
+	}
 	if err := w.resumeIntake(ctx); err != nil {
 		return fmt.Errorf("resume file intake: %w", err)
 	}
@@ -122,13 +159,21 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 	capacity := reservations{free: w.limits}
 	completed := make(chan completion)
 	active := 0
+	var delivery <-chan deliveryResult
+	failures := make(map[string]deliveryFailure)
+	defer func() {
+		cancel()
+		if delivery != nil {
+			<-delivery // Join the transfer before releasing the spool lock.
+		}
+	}()
 	var stopErr error
 	stop := func(err error) {
 		stopErr = errors.Join(stopErr, err)
 		cancel() // Stop admitting and terminate any other active attempts.
 	}
 	publish := func(j *queuedJob) {
-		if err := w.publishProgress(j.jobProgress); err != nil {
+		if err := w.publishProgress(ctx, j.jobProgress); err != nil {
 			stop(fmt.Errorf("publish job %s: %w", j.id, err))
 		} else if j.terminal() {
 			j.stopAttempts(nil)
@@ -219,13 +264,28 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 			}
 		}
 
+		// One delivery at a time, independent of task admission. A slow or
+		// failed copy must not hold reservations or delay cancellation polling.
+		if stopErr == nil && delivery == nil {
+			id, err := w.nextDelivery(failures, untilEmpty)
+			if err != nil {
+				stop(err)
+			} else if id != "" {
+				done := make(chan deliveryResult, 1)
+				delivery = done
+				go func() { done <- deliveryResult{id, w.deliver(ctx, id)} }()
+			}
+		}
 		pending := q.hasPending()
-		if active == 0 && (stopErr != nil || (untilEmpty && !pending)) {
+		if active == 0 && (stopErr != nil || (untilEmpty && !pending && delivery == nil)) {
 			if len(inboxIssues) != 0 {
 				stopErr = errors.Join(stopErr, fmt.Errorf("%d inbox submission(s) could not be registered", len(inboxIssues)))
 			}
 			if stopErr == nil {
 				stopErr = parent.Err()
+			}
+			for _, id := range slices.Sorted(maps.Keys(failures)) {
+				stopErr = errors.Join(stopErr, fmt.Errorf("deliver job %s: %w", id, failures[id].err))
 			}
 			return errors.Join(stopErr, q.limitErrors())
 		}
@@ -244,6 +304,16 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 		select {
 		case c := <-completed:
 			finish(c)
+		case result := <-delivery:
+			delivery = nil
+			if result.err == nil {
+				delete(failures, result.id)
+			} else if ctx.Err() == nil {
+				if previous := failures[result.id].err; previous == nil || previous.Error() != result.err.Error() {
+					fmt.Fprintf(w.diagnostics, "%s: delivery failed: %v\n", deliveryPath(result.id), result.err)
+				}
+				failures[result.id] = deliveryFailure{result.err, now().Add(deliveryRetryInterval)}
+			}
 		case <-ctx.Done():
 			stop(ctx.Err())
 		case <-retryWake:
@@ -305,7 +375,7 @@ func (w worker) startAttempt(ctx context.Context, j *queuedJob, t taskInstance) 
 		return prepared{}, fmt.Errorf("prepare job %s task %s: %w", j.id, t.spec.ID, err)
 	}
 	j.transition(t.waitingStatus().State, status{State: "running"})
-	if err := w.publishProgress(j.jobProgress); err != nil {
+	if err := w.publishProgress(ctx, j.jobProgress); err != nil {
 		return prepared{}, fmt.Errorf("publish job %s: %w", j.id, err)
 	}
 	return attempt, nil
@@ -332,7 +402,8 @@ func (w worker) discover(ctx context.Context, q *queue) ([]*queuedJob, error) {
 		if q.seen[id] {
 			continue
 		}
-		published, err := w.completionPublished(id)
+		p := newProject(w.processing, id)
+		published, err := w.legacyCompletion(p)
 		if err != nil {
 			return nil, fmt.Errorf("check completion for job %s: %w", id, err)
 		}
@@ -340,11 +411,10 @@ func (w worker) discover(ctx context.Context, q *queue) ([]*queuedJob, error) {
 			q.seen[id] = true
 			continue
 		}
-		j, err := w.discoverJob(ctx, newProject(w.processing, id))
+		j, err := w.discoverJob(ctx, p)
 		if err != nil {
 			return nil, fmt.Errorf("job %s: %w", id, err)
 		}
-		q.seen[id] = true
 		if !j.terminal() {
 			j.attemptCtx, j.stopAttempts = context.WithCancelCause(ctx)
 			q.jobs[id] = j
@@ -398,10 +468,10 @@ func (w worker) discoverJob(ctx context.Context, p *project) (*queuedJob, error)
 		}
 		j.observe(next)
 	}
-	return j, errors.Join(blocked, w.publishProgress(j.jobProgress))
+	return j, errors.Join(blocked, w.publishProgress(ctx, j.jobProgress))
 }
 
-func (w worker) publishProgress(j *jobProgress) error {
+func (w worker) publishProgress(ctx context.Context, j *jobProgress) error {
 	next := j.snapshot()
 	live := filepath.Join(j.meta, "status.json")
 	if next.State != "completed" {
@@ -415,7 +485,7 @@ func (w worker) publishProgress(j *jobProgress) error {
 	if err := syncDir(j.meta); err != nil {
 		return err
 	}
-	return w.publishJob(next)
+	return w.queueDelivery(ctx, next)
 }
 
 func (w worker) limitError(req resources.Request) error {

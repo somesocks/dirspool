@@ -55,9 +55,9 @@ SH
 }
 
 check_checkpoint_job() {
-    set -- "$1/processing/"*-a-checkpoint
-    meta="$1/.dirspool"
-    completion="$spool/outbox/${1##*/}/status.json"
+    set -- "$1/outbox/"*-a-checkpoint
+    meta="$1/project/.dirspool"
+    completion="$1/status.json"
     task="$meta/tasks/default"
     first="$task/attempts/0001"
     second="$task/attempts/0002"
@@ -83,8 +83,8 @@ YAML
 mv "$later" "$spool/inbox/b-later"
 "$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 1 --max-memory 1GiB || fail 'worker failed to drain retries'
 check_checkpoint_job "$spool"
-set -- "$spool/processing/"*-b-later
-later_log="$1/.dirspool/tasks/default/attempts/0001/stdout.log"
+set -- "$spool/outbox/"*-b-later
+later_log="$1/project/.dirspool/tasks/default/attempts/0001/stdout.log"
 grep -Fxq 'ran-during-retry-wait' "$later_log" || fail 'a delayed retry held the worker slot'
 
 # Restart during the delay, even without the task/job status projections.

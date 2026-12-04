@@ -118,8 +118,8 @@ removed() {
     [ -n "$group" ] && [ ! -e "$group" ] || fail "cgroup not recorded or still exists: $group"
 }
 
-for completed in "$spool/processing/"*; do
-    task="$completed/.dirspool/tasks/default"
+for completed in "$spool/outbox/"*; do
+    task="$completed/project/.dirspool/tasks/default"
     first="$task/attempts/0001"
     record "$first/intent.json" backend cgroupv2
     removed "$first/intent.json"
@@ -163,6 +163,7 @@ done
 dirspool cancel "$spool" "${job##*/}" || fail 'could not request cancellation'
 wait "$worker" || fail 'worker failed during cancellation cleanup'
 worker=
+task="$spool/outbox/${job##*/}/project/.dirspool/tasks/default"
 record "$task/attempts/0001/result.json" reason cancelled
 removed "$task/attempts/0001/result.json"
 [ ! -e "$task/attempts/0002" ] || fail 'cancelled job retried'
@@ -188,9 +189,9 @@ SH
 mv "$root/nested" "$nested_spool/inbox/nested"
 rc=0
 dirspool run "$nested_spool" "$@" > "$root/nested.log" 2>&1 || rc=$?
-set -- "$nested_spool/processing/"*-nested
+set -- "$nested_spool/outbox/"*-nested
 job=$1
-task="$job/.dirspool/tasks/default"
+task="$job/project/.dirspool/tasks/default"
 first="$task/attempts/0001"
 [ ! -f "$task/work/cgroup.path" ] || nested_group=$(awk '1' "$task/work/cgroup.path")
 grep -Fxq 'created nested cgroups' "$first/stdout.log" || fail 'job did not create nested cgroups'

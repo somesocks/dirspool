@@ -24,6 +24,7 @@ func TestUntilEmptyExhaustsRetryBudget(t *testing.T) {
 	if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, failed); err != nil {
 		t.Fatal(err)
 	}
+	task = archivedTask(task)
 	for n := 1; n <= 3; n++ {
 		var r result
 		readRecord(t, filepath.Join(task.attemptNumber(n, time.Time{}).attempt, "result.json"), &r)

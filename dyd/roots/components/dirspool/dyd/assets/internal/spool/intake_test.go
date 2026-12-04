@@ -22,13 +22,9 @@ func TestResumeFileIntake(t *testing.T) {
 				definition = "command: []\n"
 			}
 			source, id := createJobFile(t, w.layout, definition)
-			original, err := os.Stat(source)
-			if err != nil {
-				t.Fatal(err)
-			}
 			staged := filepath.Join(w.intake, id)
 			project := filepath.Join(w.processing, id)
-			outcome, path := "succeeded", filepath.Join(project, "job.yaml")
+			outcome, path := "succeeded", filepath.Join(w.outbox, id, "project", "job.yaml")
 			if invalid {
 				outcome, path = "rejected", filepath.Join(w.outbox, id, "project", "job.yaml")
 			}
@@ -47,12 +43,9 @@ func TestResumeFileIntake(t *testing.T) {
 					t.Fatal(err)
 				}
 			case "rejecting":
-				// Simulate stopping after moving the wrapper into the existing
-				// outbox staging directory, but before publication.
-				if err := w.stagePublication(jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: "empty command"}); err != nil {
-					t.Fatal(err)
-				}
-				if err := renameNoReplace(staged, filepath.Join(w.publication, "project")); err != nil {
+				// Simulate stopping with the rejection queued for delivery.
+				r := jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: "empty command"}
+				if err := w.queueDelivery(t.Context(), r); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -72,12 +65,13 @@ func TestResumeFileIntake(t *testing.T) {
 			if outcome == "succeeded" && calls != 1 {
 				t.Fatalf("started %d attempts; want exactly one", calls)
 			}
-			if installed, err := os.Stat(path); err != nil || !os.SameFile(original, installed) {
+			if installed, err := os.ReadFile(path); err != nil || string(installed) != definition {
 				t.Fatalf("job file did not move to %s: %v", path, err)
 			}
+			assertAbsent(t, project)
 			assertAbsent(t, source)
 			assertAbsent(t, staged)
-			assertAbsent(t, w.publication)
+			assertAbsent(t, w.deliveryDir(id))
 			if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, neverRun(t)); err != nil {
 				t.Fatal(err)
 			}
@@ -89,13 +83,16 @@ func TestFileIntakeCollisionLeavesSubmission(t *testing.T) {
 	root := t.TempDir()
 	l := testLayout(t, root)
 	source, id := createJobFile(t, l, "command: [echo, hello]\n")
-	// Use a committed rejection with the same ID to check the collision
-	// before moving the new file into intake.
-	previous := filepath.Join(l.inbox, "previous")
-	if err := os.Mkdir(previous, 0755); err != nil {
+	// A rejection queued for delivery still owns its local job ID.
+	previous := filepath.Join(l.intake, id)
+	if err := os.MkdirAll(previous, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.publishRejection(id, previous, "previous submission"); err != nil {
+	if err := l.queueDelivery(t.Context(), jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: "previous submission"}); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the previous job in local outtake throughout this drain.
+	if err := os.Mkdir(filepath.Join(l.outbox, id), 0755); err != nil {
 		t.Fatal(err)
 	}
 	var diagnostics strings.Builder
@@ -105,15 +102,28 @@ func TestFileIntakeCollisionLeavesSubmission(t *testing.T) {
 	if _, err := os.Stat(source); err != nil {
 		t.Fatal(err)
 	}
-	assertAbsent(t, l.intake)
-	if got := assertCompletion(t, root, id, "rejected"); got.Message != "previous submission" {
-		t.Fatalf("existing result was changed: %+v", got)
+	assertAbsent(t, previous)
+	if got, err := l.deliveryRecord(id); err != nil || got.Message != "previous submission" {
+		t.Fatalf("existing queued delivery was changed: %+v, %v", got, err)
 	}
+}
+
+func (w worker) stageJobFile(id, source string) (string, error) {
+	staged := filepath.Join(w.intake, id)
+	if err := os.MkdirAll(staged, 0755); err != nil {
+		return "", err
+	}
+	return staged, renameNoReplace(source, filepath.Join(staged, "job.yaml"))
 }
 
 func createJobFile(t *testing.T, l layout, definition string) (path, id string) {
 	t.Helper()
-	path = filepath.Join(l.inbox, "example.job.yaml")
+	return createNamedJobFile(t, l, "example", definition)
+}
+
+func createNamedJobFile(t *testing.T, l layout, name, definition string) (path, id string) {
+	t.Helper()
+	path = filepath.Join(l.inbox, name+fileJobSuffix)
 	if err := os.WriteFile(path, []byte(definition), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -121,5 +131,5 @@ func createJobFile(t *testing.T, l layout, definition string) (path, id string) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return path, created.UTC().Format("2006.01.02-15.04.05") + "-example"
+	return path, created.UTC().Format("2006.01.02-15.04.05") + "-" + name
 }

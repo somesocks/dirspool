@@ -22,6 +22,25 @@ dirspool status spool
 
 The job and all resources should be fully prepared before moving it into the inbox.
 
+## How Dirspool works
+
+The worker takes `hello` from the inbox, gives it a job ID, and puts it in `processing/`. It runs the job when its resource requests fit. Once the job finishes, the worker queues the project for delivery to the outbox, including its outputs and logs:
+
+```text
+spool/
+  inbox/
+  processing/
+  outbox/
+    2026.01.20-12.24.59-hello/
+      status.json
+      project/
+        job.yaml
+        .dirspool/
+          tasks/default/attempts/0001/stdout.log
+```
+
+If delivery fails, the worker keeps the project locally and other jobs keep running. Retrying delivery doesn’t rerun the job. The outbox holds the completed project itself, not a link back to the worker. You can mount separate filesystems at `spool/inbox` and `spool/outbox`; keep `processing/` and the worker’s state on the same local filesystem.
+
 ## Job definition
 
 Submit a standalone `NAME.job.yaml` file or bundle `job.yaml` with any scripts and inputs in a directory. Dirspool wraps standalone files in a job directory at intake. Here’s a job that includes a script:

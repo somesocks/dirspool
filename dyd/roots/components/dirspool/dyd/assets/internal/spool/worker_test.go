@@ -47,6 +47,10 @@ func runWithRunner(ctx context.Context, path string, diagnostics io.Writer, limi
 	return w.schedule(ctx, untilEmpty)
 }
 
+func (w worker) registerOne(name string) error {
+	return w.registerSubmission(context.Background(), name)
+}
+
 func TestCommitAfterCleanup(t *testing.T) {
 	root, p := submission(t)
 	runner := runnerFunc(func(_ context.Context, _ backend.Request) (backend.Outcome, error) {
@@ -69,15 +73,16 @@ func TestCommitAfterCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	var finished result
-	readRecord(t, filepath.Join(p.attempt, "result.json"), &finished)
+	archived := archivedTask(p)
+	readRecord(t, filepath.Join(archived.attempt, "result.json"), &finished)
 	if finished.State != "succeeded" || finished.ExitCode == nil || *finished.ExitCode != 0 {
 		t.Fatalf("unexpected result: %+v", finished)
 	}
-	assertAbsent(t, filepath.Join(p.meta, "status.json"))
+	assertAbsent(t, p.dir)
+	assertAbsent(t, filepath.Join(archived.meta, "status.json"))
 	committed := assertCompletion(t, root, p.id, "succeeded")
-	link := filepath.Join(filepath.Dir(outboxStatus(root, p.id)), "project")
-	if target, err := os.Readlink(link); err != nil || target != filepath.Join("..", "..", "processing", p.id) {
-		t.Fatalf("project link = %q, %v; want relative link to %s", target, err, p.dir)
+	if info, err := os.Lstat(archived.dir); err != nil || !info.IsDir() {
+		t.Fatalf("outbox project is not a real directory: %v, %v", info, err)
 	}
 	before, err := os.Stat(outboxStatus(root, p.id))
 	if err != nil {
@@ -267,7 +272,7 @@ func TestRejectSubmittedMetadata(t *testing.T) {
 	assertAbsent(t, p.dir)
 	assertAbsent(t, filepath.Join(root, metadataDir, "rejected"))
 	got := assertCompletion(t, root, p.id, "rejected")
-	if !strings.Contains(got.Message, "remove it before resubmitting") || !strings.Contains(diagnostics.String(), "outbox/"+p.id) {
+	if !strings.Contains(got.Message, "remove it before resubmitting") || !strings.Contains(diagnostics.String(), deliveryPath(p.id)) {
 		t.Fatalf("rejection lacks actionable reason and location: %+v, %q", got, diagnostics.String())
 	}
 	original, err := os.ReadFile(filepath.Join(filepath.Dir(outboxStatus(root, p.id)), "project", marker))
@@ -310,6 +315,16 @@ func submission(t *testing.T) (string, taskInstance) {
 	}
 	p := newProject(filepath.Join(root, "processing"), born.UTC().Format("2006.01.02-15.04.05")+"-example")
 	return root, p.taskFor(taskSpec{ID: job.SingleTaskID})
+}
+
+func archivedTask(p taskInstance) taskInstance {
+	if filepath.Base(p.dir) == "project" {
+		return p
+	}
+	root := filepath.Dir(filepath.Dir(p.dir))
+	archived := newProject(filepath.Join(root, "outbox", p.id), "project")
+	archived.id = p.id
+	return archived.taskFor(p.spec).attemptNumber(p.number, p.retryAt)
 }
 
 func outboxStatus(root, id string) string { return filepath.Join(root, "outbox", id, "status.json") }

@@ -90,6 +90,8 @@ YAML
     worker=
     [ "$status" -eq 0 ] || fail "worker exited with status $status"
 
+    set -- "$spool/outbox/"*-a-matrix
+    tasks="$1/project/.dirspool/tasks"
     for seed in 1 2 3; do
         grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$tasks/SEED=$seed/attempts/0001/result.json" || fail "task $seed did not succeed"
     done

@@ -35,12 +35,12 @@ printf '%s\n' "$status" | grep -Fxq 'Pending (2)' || fail 'status did not recogn
 printf '%s\n' "$status" | grep -Fq 'inbox/example.job.yaml' || fail 'status did not name the pending file'
 
 dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'worker failed to drain'
-set -- "$spool/processing/"*-example
-[ "$#" -eq 1 ] && [ -d "$1" ] || fail 'expected a job directory named from the file'
-project=$1
+set -- "$spool/outbox/"*-example
+[ "$#" -eq 1 ] && [ -d "$1/project" ] && [ ! -L "$1/project" ] || fail 'expected a job directory named from the file'
+project="$1/project"
 cmp -s "$root/unrelated.yaml" "$project/job.yaml" || fail 'job.yaml was changed'
 grep -Fxq 'standalone job' "$project/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'command did not run'
-grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$spool/outbox/${project##*/}/status.json" || fail 'job did not succeed'
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$1/status.json" || fail 'job did not succeed'
 set -- "$spool/outbox/"*-invalid
 [ "$#" -eq 1 ] && [ -d "$1" ] || fail 'invalid file did not publish an outcome'
 grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1/status.json" || fail 'invalid file was not rejected'

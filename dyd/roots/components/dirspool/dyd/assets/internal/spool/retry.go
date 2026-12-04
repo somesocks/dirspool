@@ -18,36 +18,31 @@ func Retry(ctx context.Context, root, id string) (string, error) {
 		return "", fmt.Errorf("invalid job ID %q", id)
 	}
 	l := layoutAt(root)
-	complete, err := l.completionPublished(id)
+	source, complete, err := l.completedProject(id)
 	if err != nil {
 		return "", err
 	}
 	if !complete {
 		return "", fmt.Errorf("job %q has no completed entry in outbox/", id)
 	}
-	source := filepath.Join(l.processing, id)
-	var sourceInfo os.FileInfo
-	for _, dir := range []string{l.inbox, l.processing, source} {
-		info, err := os.Lstat(dir)
-		if err != nil {
-			return "", err
-		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("%s is not a directory", dir)
-		}
-		sourceInfo = info
+	if exists, err := existingDir(l.inbox); err != nil || !exists {
+		return "", errors.Join(errors.New("inbox is unavailable"), err)
 	}
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 
-	stage, err := os.MkdirTemp(root, ".retry-")
+	inboxMeta := filepath.Join(l.inbox, metadataDir)
+	if err := ensureDir(inboxMeta); err != nil {
+		return "", err
+	}
+	stage, err := os.MkdirTemp(inboxMeta, ".retry-")
 	if err != nil {
 		return "", err
 	}
 	defer cleanRetryStage(stage)
 	copyPath := filepath.Join(stage, "project")
-	if err := copyProjectDir(ctx, source, copyPath, sourceInfo.Mode(), true); err != nil {
+	if err := copyProject(ctx, source, copyPath, true); err != nil {
 		return "", fmt.Errorf("copy job %q: %w", id, err)
 	}
 	if err := syncDir(stage); err != nil {
@@ -66,7 +61,36 @@ func Retry(ctx context.Context, root, id string) (string, error) {
 	return name, nil
 }
 
-func copyProjectDir(ctx context.Context, source, dest string, mode fs.FileMode, top bool) error {
+func copyProject(ctx context.Context, source, dest string, omitMetadata bool) error {
+	info, err := os.Lstat(source)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a project directory", source)
+	}
+	mount, err := mountIdentity(filepath.Dir(source))
+	if err != nil {
+		return err
+	}
+	return copyProjectDir(ctx, source, dest, info, omitMetadata, mount)
+}
+
+func checkMount(path string, want uint64) error {
+	got, err := mountIdentity(path)
+	if err != nil {
+		return err
+	}
+	if got != want {
+		return fmt.Errorf("cannot transfer across a mount inside a project: %s", path)
+	}
+	return nil
+}
+
+func copyProjectDir(ctx context.Context, source, dest string, info fs.FileInfo, omitMetadata bool, mount uint64) error {
+	if err := checkMount(source, mount); err != nil {
+		return err
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -81,7 +105,7 @@ func copyProjectDir(ctx context.Context, source, dest string, mode fs.FileMode, 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if top && entry.Name() == metadataDir {
+		if omitMetadata && entry.Name() == metadataDir {
 			continue
 		}
 		info, err := entry.Info()
@@ -91,9 +115,11 @@ func copyProjectDir(ctx context.Context, source, dest string, mode fs.FileMode, 
 		from, to := filepath.Join(source, entry.Name()), filepath.Join(dest, entry.Name())
 		switch mode := info.Mode(); {
 		case mode.IsDir():
-			err = copyProjectDir(ctx, from, to, mode, false)
+			err = copyProjectDir(ctx, from, to, info, false, mount)
 		case mode.IsRegular():
-			err = copyProjectFile(ctx, from, to, mode)
+			if err = checkMount(from, mount); err == nil {
+				err = copyProjectFile(ctx, from, to, info)
+			}
 		case mode&os.ModeSymlink != 0:
 			var target string
 			target, err = os.Readlink(from)
@@ -111,10 +137,10 @@ func copyProjectDir(ctx context.Context, source, dest string, mode fs.FileMode, 
 	if err != nil {
 		return err
 	}
-	return finishCopy(dir, mode)
+	return finishCopy(dir, info)
 }
 
-func copyProjectFile(ctx context.Context, source, dest string, mode fs.FileMode) error {
+func copyProjectFile(ctx context.Context, source, dest string, info fs.FileInfo) error {
 	in, err := os.Open(source)
 	if err != nil {
 		return err
@@ -124,39 +150,59 @@ func copyProjectFile(ctx context.Context, source, dest string, mode fs.FileMode)
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, retryReader{ctx: ctx, in: in}); err != nil {
+	if _, err := io.Copy(out, transferReader{ctx: ctx, in: in}); err != nil {
 		return errors.Join(err, out.Close())
 	}
-	return finishCopy(out, mode)
+	return finishCopy(out, info)
 }
 
-func finishCopy(f *os.File, mode fs.FileMode) error {
-	if err := f.Chmod(mode.Perm()); err != nil {
+func finishCopy(f *os.File, info fs.FileInfo) error {
+	if err := f.Chmod(info.Mode().Perm()); err != nil {
+		return errors.Join(err, f.Close())
+	}
+	if err := os.Chtimes(f.Name(), info.ModTime(), info.ModTime()); err != nil {
 		return errors.Join(err, f.Close())
 	}
 	return errors.Join(f.Sync(), f.Close())
 }
 
-type retryReader struct {
+type transferReader struct {
 	ctx context.Context
 	in  io.Reader
 }
 
-func (r retryReader) Read(p []byte) (int, error) {
+func (r transferReader) Read(p []byte) (int, error) {
 	if err := r.ctx.Err(); err != nil {
 		return 0, err
 	}
 	return r.in.Read(p)
 }
 
-func cleanRetryStage(stage string) {
-	// Nested copies may already have the source's read-only permissions.
-	// WalkDir does not follow symlinks, so only staged directories are chmodded.
-	_ = filepath.WalkDir(stage, func(path string, entry fs.DirEntry, err error) error {
-		if err == nil && entry.IsDir() {
+func cleanRetryStage(stage string) { _ = removeCopiedTree(stage) }
+
+func removeCopiedTree(path string) error {
+	if exists, err := entryExists(path); err != nil || !exists {
+		return err
+	}
+	mount, err := mountIdentity(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	// Make read-only directories removable, without following symbolic links
+	// or descending into a mount within the original project.
+	if err := filepath.WalkDir(path, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := checkMount(path, mount); err != nil {
+			return err
+		}
+		if entry.IsDir() {
 			return os.Chmod(path, 0700)
 		}
+		return nil
+	}); err != nil {
 		return err
-	})
-	_ = os.RemoveAll(stage)
+	}
+	return os.RemoveAll(path)
 }

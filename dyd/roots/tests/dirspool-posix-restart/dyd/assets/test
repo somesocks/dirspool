@@ -55,17 +55,16 @@ worker=
 [ "$status" -eq 1 ] || fail "expected worker exit status 1 after SIGTERM, got $status"
 [ ! -e "$queued_attempt/intent.json" ] || fail 'worker admitted another job during shutdown'
 
-interrupted_task="$interrupted/.dirspool/tasks/default"
-result="$interrupted_task/attempts/0001/result.json"
+result_path='.dirspool/tasks/default/attempts/0001/result.json'
+result="$interrupted/$result_path"
 grep -Eq '"reason"[[:space:]]*:[[:space:]]*"interrupted"' "$result" || fail 'interruption was not recorded'
 cp "$result" "$spool/interrupted-result.json"
-interrupted_done="$spool/outbox/${interrupted##*/}/status.json"
-grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$interrupted_done" || fail 'interruption without retries was not published'
-cp "$interrupted_done" "$spool/interrupted-completion.json"
 
 "$bin" run "$spool" --backend=posix --until-empty --max-tasks 1 --max-cpu 2 --max-memory 2GiB || fail 'restarted worker failed to drain the spool'
-cmp -s "$result" "$spool/interrupted-result.json" || fail 'restart rewrote the interrupted result'
-cmp -s "$interrupted_done" "$spool/interrupted-completion.json" || fail 'restart rewrote the completion'
+completion="$spool/outbox/${interrupted##*/}"
+cmp -s "$completion/project/$result_path" "$spool/interrupted-result.json" || fail 'restart rewrote the interrupted result'
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"failed"' "$completion/status.json" || fail 'interruption without retries was not published'
+queued_attempt="$spool/outbox/${queued##*/}/project/.dirspool/tasks/default/attempts/0001"
 grep -Fxq 'resumed' "$queued_attempt/stdout.log" || fail 'queued job did not run after restart'
 grep -Eq '"state"[[:space:]]*:[[:space:]]*"succeeded"' "$queued_attempt/result.json" || fail 'queued job did not succeed'
 

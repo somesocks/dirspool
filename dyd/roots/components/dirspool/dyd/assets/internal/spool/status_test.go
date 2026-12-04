@@ -44,10 +44,11 @@ func TestWriteStatusShowsExistingRecords(t *testing.T) {
 		}
 		return p
 	}
-	for _, name := range []string{"new project", "bad"} {
-		if err := os.Mkdir(filepath.Join(l.inbox, name), 0755); err != nil {
-			t.Fatal(err)
-		}
+	if err := os.Mkdir(filepath.Join(l.inbox, "new project"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(l.intake, "bad"), 0755); err != nil {
+		t.Fatal(err)
 	}
 	live("waiting", "pending", "resource request exceeds worker limits", map[string]int{"queued": 2})
 	live("active", "in_progress", "", map[string]int{"running": 1, "queued": 2})
@@ -64,11 +65,16 @@ func TestWriteStatusShowsExistingRecords(t *testing.T) {
 		}
 	}
 	live("done", "in_progress", "stale processing status", map[string]int{"running": 1})
-	if err := l.publishJob(jobStatus{JobID: "done", State: "completed", Outcome: "succeeded", Tasks: map[string]int{"succeeded": 1}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := l.publishRejection("bad", filepath.Join(l.inbox, "bad"), "unknown job.yaml key"); err != nil {
-		t.Fatal(err)
+	for _, r := range []jobStatus{
+		{JobID: "done", State: "completed", Outcome: "succeeded", Tasks: map[string]int{"succeeded": 1}},
+		{JobID: "bad", State: "completed", Outcome: "rejected", Message: "unknown job.yaml key"},
+	} {
+		if err := l.queueDelivery(t.Context(), r); err != nil {
+			t.Fatal(err)
+		}
+		if err := l.deliver(t.Context(), r.JobID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	want := `Pending (2)
   "inbox/new project": awaiting intake
@@ -145,7 +151,7 @@ func TestWriteStatusDoesNotPublishFinishedAttempt(t *testing.T) {
 		t.Fatalf("finished attempt is not a committed completion:\n%s", got)
 	}
 	assertAbsent(t, live)
-	assertAbsent(t, w.publication)
+	assertAbsent(t, w.deliveryDir(p.id))
 	assertAbsent(t, filepath.Dir(outboxStatus(root, p.id)))
 }
 
