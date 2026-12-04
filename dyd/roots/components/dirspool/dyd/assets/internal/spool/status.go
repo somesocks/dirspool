@@ -80,7 +80,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 	known := make(map[string]bool)
 	for _, entry := range outtake {
 		id := entry.Name()
-		if !entry.IsDir() || id == metadataDir {
+		if !entry.IsDir() || !validJobID(id) {
 			continue
 		}
 		row, found, err := l.inspectDeliveryOrCompletion(id)
@@ -141,7 +141,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 			known[id] = true
 			rows = append(rows, statusRow{
 				jobStatus: jobStatus{JobID: id, State: "pending"},
-				path:      filepath.Join("inbox", metadataDir, "claims", id), hint: "awaiting intake",
+				path:      filepath.Join("inbox", metadataDir, outgoingDir, id), hint: "awaiting intake",
 			})
 		}
 	}
@@ -159,7 +159,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 		if present {
 			rows = append(rows, statusRow{
 				jobStatus: jobStatus{JobID: id, State: "pending"},
-				path:      filepath.Join(processingDir, metadataDir, "intake", id), hint: "awaiting intake",
+				path:      filepath.Join(processingDir, metadataDir, incomingDir, id), hint: "awaiting intake",
 			})
 		}
 	}

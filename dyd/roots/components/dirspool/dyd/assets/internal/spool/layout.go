@@ -10,14 +10,16 @@ import (
 
 const (
 	processingDir = "processing"
-	outtakeDir    = "outtake"
+	incomingDir   = "incoming"
+	outgoingDir   = "outgoing"
+	trashDir      = "trash"
 )
 
 type layout struct {
 	inbox, processing, outbox, outtake string
 	meta, intake, intakePending        string
 	claims, inboxTrash                 string
-	outboxStage, retiredOuttake        string
+	outboxStage, processingTrash       string
 }
 
 func layoutAt(root string) layout {
@@ -26,12 +28,11 @@ func layoutAt(root string) layout {
 
 func layoutFor(inbox, processing, outbox string) layout {
 	meta := filepath.Join(processing, metadataDir)
-	outtake := filepath.Join(meta, outtakeDir)
 	return layout{
-		inbox: inbox, processing: processing, outbox: outbox, outtake: outtake,
-		meta: meta, intake: filepath.Join(meta, "intake"), intakePending: filepath.Join(meta, "intake-pending"),
-		claims: filepath.Join(inbox, metadataDir, "claims"), inboxTrash: filepath.Join(inbox, metadataDir, "trash"),
-		outboxStage: filepath.Join(outbox, metadataDir, "publication"), retiredOuttake: filepath.Join(outtake, metadataDir),
+		inbox: inbox, processing: processing, outbox: outbox, outtake: filepath.Join(meta, outgoingDir),
+		meta: meta, intake: filepath.Join(meta, incomingDir), intakePending: filepath.Join(meta, "intake-pending"),
+		claims: filepath.Join(inbox, metadataDir, outgoingDir), inboxTrash: filepath.Join(inbox, metadataDir, trashDir),
+		outboxStage: filepath.Join(outbox, metadataDir, incomingDir), processingTrash: filepath.Join(meta, trashDir),
 	}
 }
 

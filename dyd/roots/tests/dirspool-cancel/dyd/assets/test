@@ -43,7 +43,7 @@ case "$X:$DIRSPOOL_ATTEMPT" in
 esac
 SH
 cat > "$other/job.yaml" <<'YAML'
-command: [sh, -c, 'pid=; for box in processing/.dirspool/outtake outbox; do set -- "$DIRSPOOL_PROJECT_DIR"/../../"$box"/*-a-matrix/project/.dirspool/tasks/X=2; if pid=$(cat "$1/work/child.pid" 2>/dev/null) && test -s "$1/attempts/0001/result.json"; then break; fi; pid=; done; test -n "$pid" || exit 22; if kill -0 "$pid" 2>/dev/null; then exit 23; fi; echo ran-after-cleanup']
+command: [sh, -c, 'pid=; for box in processing/.dirspool/outgoing outbox; do set -- "$DIRSPOOL_PROJECT_DIR"/../../"$box"/*-a-matrix/project/.dirspool/tasks/X=2; if pid=$(cat "$1/work/child.pid" 2>/dev/null) && test -s "$1/attempts/0001/result.json"; then break; fi; pid=; done; test -n "$pid" || exit 22; if kill -0 "$pid" 2>/dev/null; then exit 23; fi; echo ran-after-cleanup']
 YAML
 mv "$matrix" "$spool/inbox/a-matrix"
 mv "$other" "$spool/inbox/b-other"

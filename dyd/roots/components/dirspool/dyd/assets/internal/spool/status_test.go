@@ -105,7 +105,7 @@ func TestWriteStatusShowsClaimedFile(t *testing.T) {
 	if err := os.Mkdir(empty, 0755); err != nil {
 		t.Fatal(err)
 	}
-	want := fmt.Sprintf("Pending (1)\n  %q: awaiting intake\nIn progress (0)\nCompleted (0)\n", filepath.Join(processingDir, metadataDir, "intake", id))
+	want := fmt.Sprintf("Pending (1)\n  %q: awaiting intake\nIn progress (0)\nCompleted (0)\n", filepath.Join(processingDir, metadataDir, "incoming", id))
 	if got := spoolStatus(t, root); got != want {
 		t.Fatalf("status:\n%s\nwant:\n%s", got, want)
 	}

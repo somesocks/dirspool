@@ -14,7 +14,9 @@ import (
 
 func (l layout) deliveryDir(id string) string { return filepath.Join(l.outtake, id) }
 
-func deliveryPath(id string) string { return filepath.Join(processingDir, metadataDir, outtakeDir, id) }
+func deliveryPath(id string) string {
+	return filepath.Join(processingDir, metadataDir, outgoingDir, id)
+}
 
 func (l layout) deliveryRecord(id string) (jobStatus, error) {
 	var r jobStatus
@@ -79,9 +81,6 @@ func (w worker) recoverOuttake() error {
 		return err
 	}
 	for _, entry := range entries {
-		if entry.Name() == metadataDir {
-			continue
-		}
 		dir := w.deliveryDir(entry.Name())
 		if !entry.IsDir() || !validJobID(entry.Name()) {
 			return fmt.Errorf("invalid local outtake entry %s", dir)
@@ -109,19 +108,19 @@ func (w worker) recoverOuttake() error {
 			return err
 		}
 	}
-	if present, err := existingDir(w.retiredOuttake); err != nil || !present {
+	if present, err := existingDir(w.processingTrash); err != nil || !present {
 		return err
 	}
-	retired, err := os.ReadDir(w.retiredOuttake)
-	if err != nil || len(retired) == 0 {
+	trash, err := os.ReadDir(w.processingTrash)
+	if err != nil || len(trash) == 0 {
 		return err
 	}
-	if err := syncDir(w.retiredOuttake); err != nil {
+	if err := syncDir(w.processingTrash); err != nil {
 		return err
 	}
-	for _, entry := range retired {
-		if err := w.removeRetiredDelivery(filepath.Join(w.retiredOuttake, entry.Name())); err != nil {
-			fmt.Fprintf(w.diagnostics, "warning: clean retired outtake %s: %v\n", entry.Name(), err)
+	for _, entry := range trash {
+		if err := w.removeRetiredDelivery(filepath.Join(w.processingTrash, entry.Name())); err != nil {
+			fmt.Fprintf(w.diagnostics, "warning: clean processing trash %s: %v\n", entry.Name(), err)
 		}
 	}
 	return nil
@@ -173,17 +172,17 @@ func (l layout) deliver(ctx context.Context, id string) error {
 	}
 	// Rename the queue entry before deleting any bytes. Restart must never
 	// mistake a partial removal for a project that still needs delivery.
-	if err := ensureDir(l.retiredOuttake); err != nil {
+	if err := ensureDir(l.processingTrash); err != nil {
 		return err
 	}
-	retired := filepath.Join(l.retiredOuttake, r.TransferID)
-	if err := renameNoReplace(l.deliveryDir(id), retired); err != nil {
+	trash := filepath.Join(l.processingTrash, r.TransferID)
+	if err := renameNoReplace(l.deliveryDir(id), trash); err != nil {
 		return err
 	}
-	if err := errors.Join(syncDir(l.retiredOuttake), syncDir(l.outtake)); err != nil {
+	if err := errors.Join(syncDir(l.processingTrash), syncDir(l.outtake)); err != nil {
 		return err
 	}
-	return l.removeRetiredDelivery(retired)
+	return l.removeRetiredDelivery(trash)
 }
 
 // Prepare the exact public wrapper in private outtake. The status file
@@ -226,7 +225,7 @@ func (l layout) removeRetiredDelivery(path string) error {
 	if err := removeCopiedTree(path); err != nil {
 		return err
 	}
-	return syncDir(l.retiredOuttake)
+	return syncDir(l.processingTrash)
 }
 
 func publishedTransfer(final string, r jobStatus) (bool, error) {

@@ -58,6 +58,8 @@ id=${job##*/}
 [ ! -e "$spool/outbox/$id" ] || fail 'partial completion was visible'
 [ -f "$spool/processing/.dirspool/worker.lock" ] || fail 'worker lock is missing from processing'
 [ ! -e "$spool/.dirspool" ] || fail 'worker created state at the spool root'
+[ -d "$spool/inbox/.dirspool/outgoing" ] || fail 'inbox claim directory is missing'
+[ -d "$spool/processing/.dirspool/incoming" ] || fail 'processing staging directory is missing'
 # Block the final commit after execution. Removing this foreign entry must
 # let restart finish the saved attempt's publication without running it again.
 mkdir "$spool/outbox/$id"
@@ -74,19 +76,22 @@ grep -Fq 'job ID collision' "$root/initial.log" || fail 'missing outbox collisio
 grep -Fxq foreign "$spool/outbox/$id/foreign" || fail 'worker modified conflicting entry'
 [ ! -e "$job" ] || fail 'worker left the finished job in processing'
 [ ! -e "$spool/outtake" ] || fail 'worker created a public outtake directory'
-grep -Fxq output "$spool/processing/.dirspool/outtake/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'private outtake is missing output'
+grep -Fxq output "$spool/processing/.dirspool/outgoing/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'private outgoing entry is missing output'
 dirspool status "$spool" > "$root/status"
-grep -F "processing/.dirspool/outtake/$id" "$root/status" | grep -Fq 'awaiting outbox delivery' || fail 'status does not show the blocked delivery'
+grep -F "processing/.dirspool/outgoing/$id" "$root/status" | grep -Fq 'awaiting outbox delivery' || fail 'status does not show the blocked delivery'
 set -- "$spool/outbox/"*-later
 grep -Fxq later "$1/project/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'blocked delivery prevented an unrelated job from finishing'
 rm "$spool/outbox/$id/foreign"
 rmdir "$spool/outbox/$id"
 dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'restart did not deliver the completed project'
-[ ! -e "$spool/processing/.dirspool/outtake/$id" ] || fail 'worker left a copy in private outtake'
+[ ! -e "$spool/processing/.dirspool/outgoing/$id" ] || fail 'worker left a copy in processing outgoing'
 if [ "$outbox_mounted" = yes ]; then
-    [ -d "$spool/outbox/.dirspool/publication" ] || fail 'cross-mount delivery did not stage a copy'
+    [ -d "$spool/outbox/.dirspool/incoming" ] || fail 'cross-mount delivery did not stage a copy'
+    trash="$spool/processing/.dirspool/trash"
+    [ -d "$trash" ] && [ -z "$(ls -A "$trash")" ] || fail 'cross-mount delivery did not clean up processing trash'
 else
-    [ ! -e "$spool/outbox/.dirspool/publication" ] || fail 'same-filesystem delivery staged a copy'
+    [ ! -e "$spool/outbox/.dirspool/incoming" ] || fail 'same-filesystem delivery staged a copy'
+    [ ! -e "$spool/processing/.dirspool/trash" ] || fail 'same-filesystem delivery used processing trash'
 fi
 [ -d "$spool/outbox/$id/project" ] && [ ! -L "$spool/outbox/$id/project" ] || fail 'outbox does not own the project'
 grep -Fxq output "$spool/outbox/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'outbox is missing output'

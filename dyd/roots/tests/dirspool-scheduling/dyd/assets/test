@@ -39,7 +39,7 @@ resources: {cpu: 1, memory: 1MiB}
 YAML
 mkdir "$spool/staging/b-wide"
 cat > "$spool/staging/b-wide/job.yaml" <<'YAML'
-command: [sh, -c, 'set -e; for job in a-hold c-fit; do set -- "$SCHEDULE_SPOOL/processing/.dirspool/outtake/"*-"$job"/project/.dirspool/tasks/default/attempts/0001/result.json; if ! test -s "$1"; then set -- "$SCHEDULE_SPOOL/outbox/"*-"$job"/project/.dirspool/tasks/default/attempts/0001/result.json; test -s "$1"; fi; done; touch "$SCHEDULE_GATES/b.started"']
+command: [sh, -c, 'set -e; for job in a-hold c-fit; do set -- "$SCHEDULE_SPOOL/processing/.dirspool/outgoing/"*-"$job"/project/.dirspool/tasks/default/attempts/0001/result.json; if ! test -s "$1"; then set -- "$SCHEDULE_SPOOL/outbox/"*-"$job"/project/.dirspool/tasks/default/attempts/0001/result.json; test -s "$1"; fi; done; touch "$SCHEDULE_GATES/b.started"']
 resources: {cpu: 2, memory: 1MiB}
 YAML
 mkdir "$spool/staging/d-impossible"

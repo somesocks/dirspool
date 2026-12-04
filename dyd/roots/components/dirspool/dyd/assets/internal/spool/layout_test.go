@@ -52,7 +52,8 @@ func TestRestartFinishesJobPublication(t *testing.T) {
 			r.TransferID = "test-transfer"
 			final := filepath.Dir(outboxStatus(root, p.id))
 			stage := filepath.Join(w.outboxStage, r.TransferID)
-			retired := filepath.Join(w.retiredOuttake, r.TransferID)
+			trash := filepath.Join(w.processing, metadataDir, "trash")
+			retired := filepath.Join(trash, r.TransferID)
 			dir := w.deliveryDir(p.id)
 			if phase == "before-handoff" {
 				if err := os.Mkdir(dir, 0755); err != nil {
@@ -104,7 +105,7 @@ func TestRestartFinishesJobPublication(t *testing.T) {
 				}
 			}
 			if phase == "after-retirement" {
-				if err := ensureDir(w.retiredOuttake); err != nil {
+				if err := ensureDir(trash); err != nil {
 					t.Fatal(err)
 				}
 				if err := renameNoReplace(dir, retired); err != nil {

@@ -32,7 +32,7 @@ func TestResumeInboxClaim(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(partial, "job.yaml"), []byte("command:"), 0644); err != nil {
 					t.Fatal(err)
 				}
-				if got := spoolStatus(t, root); !strings.Contains(got, "Pending (1)") || !strings.Contains(got, "inbox/.dirspool/claims/") {
+				if got := spoolStatus(t, root); !strings.Contains(got, "Pending (1)") || !strings.Contains(got, "inbox/.dirspool/outgoing/") {
 					t.Fatalf("interrupted claim status: %s", got)
 				}
 			} else {

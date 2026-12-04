@@ -147,9 +147,6 @@ func (l layout) nextDelivery(failures map[string]deliveryFailure, untilEmpty boo
 	at := now()
 	for _, entry := range entries {
 		id := entry.Name()
-		if id == metadataDir {
-			continue
-		}
 		if !entry.IsDir() || !validJobID(id) {
 			return "", fmt.Errorf("invalid local outtake entry %s", id)
 		}
