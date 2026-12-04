@@ -2,7 +2,7 @@
 
 ## 1. Purpose and scope
 
-Dirspool is a filesystem-native, resource-aware local compute spooler. Users submit complete project directories; an independent worker queues and executes their tasks, including Cartesian parameter sweeps. It is a foreground CLI utility, not a distributed scheduler. Multiple machines may run independent instances and receive projects via SSH, SFTP or rsync.
+Dirspool is a filesystem-native, resource-aware local compute spooler. Users submit complete project directories or standalone job files; an independent worker queues and executes their tasks, including Cartesian parameter sweeps. It is a foreground CLI utility, not a distributed scheduler. Multiple machines may run independent instances and receive projects via SSH, SFTP or rsync.
 
 Target Linux and macOS. No database, broker, central coordinator, network listener, mandatory client, systemd dependency, container management, priority scheduling, or embedded expression language. Boot provisioning and disk encryption are outside this project's scope. Assume trusted submitters; resource enforcement is not a security sandbox.
 
@@ -25,7 +25,7 @@ dirspool retry ./spool JOB_ID
 
 POSIX is the default backend on Linux and macOS. It accounts for reservations without enforcing them. On Linux, select `--backend=cgroupv2` explicitly to enforce CPU and memory limits. Worker CPU and task-slot limits default to the logical CPUs available to the worker. The memory budget defaults to 80% of detected physical RAM, not a container quota. CLI flags override these worker limits; validate and report the effective limits at startup. Job defaults are one CPU and 1 GiB per task, no extra job-wide caps, no retries, zero retry delay, and unlimited runtime.
 
-`dirspool validate PROJECT` checks a project directory before submission using the same project and `job.yaml` rules as intake, including job resource caps. On success it reports the resolved task count, including matrix filters. It does not modify the project, execute its command, or check a specific worker’s capacity or spool collisions.
+`dirspool validate SUBMISSION` checks a project directory or `NAME.job.yaml` file using the same rules as intake, including job resource caps. On success it reports the resolved task count, including matrix filters. It does not modify the submission, execute its command, or check a specific worker’s capacity or spool collisions.
 
 `dirspool status SPOOL` is a read-only view of the existing spool. It reports pending submissions, unfinished jobs and their task counts, and completed outbox outcomes. Show recorded reasons for waiting, retry deadlines, blocked cleanup, and rejections when available. It works with or without a running worker, does not acquire the worker lock, and does not create, repair, or publish records. The view is not an atomic snapshot of all jobs.
 
@@ -42,15 +42,15 @@ spool/
     project               # relative link, or the original rejected directory
 ```
 
-Prepare a project outside `inbox/`, finish all writes, then atomically rename it into `inbox/` on the same filesystem. A user-managed `staging/` directory is optional, not part of the spool protocol. No READY marker. Do not copy directly into `inbox/` or overwrite an existing submission.
+Prepare a submission outside `inbox/`, finish all writes, then atomically rename it into `inbox/` on the same filesystem. A submission is a project directory or a regular file named `NAME.job.yaml`. Wrap a standalone file as `job.yaml` in a new project directory; do not bring in neighboring files. Finish interrupted wrapping before accepting new inbox entries. A user-managed `staging/` directory is optional, not part of the spool protocol. No READY marker. Do not copy directly into `inbox/` or overwrite an existing submission.
 
-The worker considers submissions present at startup and those arriving while it is active. Use the project directory's birth time, not its modification time or metadata change time. If birth time is unavailable, report the error and leave the submission intact. Birth time reflects directory creation, not necessarily upload completion.
+The worker considers submissions present at startup and those arriving while it is active. Use the birth time of the submitted directory or file, not its modification time or metadata change time. If birth time is unavailable, report the error and leave the submission intact. Birth time reflects creation, not necessarily upload completion.
 
-The ID is `YYYY.MM.DD-HH.MM.SS-<original-name>`, using birth time in UTC truncated to seconds. For example: `2026.01.20-12.24.59-simulation`. An ID collision in `processing/` or `outbox/` is diagnosed without overwriting, merging, or consuming the submission in `inbox/`. Admit accepted projects in lexicographic ID order; same-second jobs sort by name. No counters or priorities.
+The ID is `YYYY.MM.DD-HH.MM.SS-<name>`, using birth time in UTC truncated to seconds. Use the directory name or the file name without the `.job.yaml` suffix. For example: `2026.01.20-12.24.59-simulation`. An ID collision in `processing/` or `outbox/` is diagnosed without overwriting, merging, or consuming the submission in `inbox/`. Admit accepted projects in lexicographic ID order; same-second jobs sort by name. No counters or priorities.
 
 Validate before moving an accepted project to `processing/<id>/` by no-replace rename. Resolve and persist the immutable manifest before launching any task. Finish interrupted registration on restart. The accepted project never moves again: retries and completion preserve its path. Users must not edit shared inputs while a job is active.
 
-An invalid submission never runs. Publish `outbox/<id>/` with outcome `rejected`, a readable reason in `status.json`, and the untouched original submission as `project/`. Report the reason and saved location to the user. Reject any submission containing a preexisting `.dirspool` entry; do not read or replace that entry. A committed rejection no longer occupies `inbox/` and does not create a project in `processing/`.
+An invalid submission never runs. Publish `outbox/<id>/` with outcome `rejected`, a readable reason in `status.json`, and the original project in `project/`. For a standalone file, preserve the submitted file as `project/job.yaml`. Report the reason and saved location to the user. Reject any submission containing a preexisting `.dirspool` entry; do not read or replace that entry. A committed rejection no longer occupies `inbox/` and does not create a project in `processing/`.
 
 ## 4. Job definition
 
@@ -198,7 +198,8 @@ If interrupted before publication, finish the outstanding commit on restart with
 ## 11. Acceptance tests
 
 - A minimal job runs from a fresh spool with the default backend on Linux and macOS, without configuring cgroups or installing a service.
-- Preflight is read-only and agrees with intake on project validity and resolved task count. A worker can still reject a valid project that exceeds its effective limits.
+- Preflight is read-only and agrees with intake on validity and resolved task count for both directory submissions and standalone job files. A worker can still reject a valid job that exceeds its effective limits.
+- Standalone files keep their identity and contents when wrapped. Restart after an interrupted wrap does not lose the file or register the same submission twice.
 - A continuous worker started on an empty spool handles successive submissions after going idle, holds the lock while waiting, and honors shutdown. `--until-empty` exits when the spool is drained.
 - Status reports inbox submissions, unfinished work, and committed outcomes without changing the spool or interfering with a running worker. A finished attempt without an outbox entry is not reported as a completed job.
 - Partially uploaded staging projects never execute; atomic submission works while scheduler is stopped.

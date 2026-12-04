@@ -2,6 +2,7 @@ package spool
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -83,6 +84,32 @@ Completed (2)
 	if got := spoolStatus(t, root); got != want {
 		t.Fatalf("status:\n%s\nwant:\n%s", got, want)
 	}
+}
+
+func TestWriteStatusShowsClaimedFile(t *testing.T) {
+	root := t.TempDir()
+	w := worker{layout: testLayout(t, root)}
+	const yaml = "command: [echo, hello]\n"
+	source, id := createJobFile(t, w.layout, yaml)
+	staged, err := w.stageJobFile(id, source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	empty := filepath.Join(w.intake, "empty-wrapper")
+	if err := os.Mkdir(empty, 0755); err != nil {
+		t.Fatal(err)
+	}
+	want := fmt.Sprintf("Pending (1)\n  %q: awaiting intake\nIn progress (0)\nCompleted (0)\n", filepath.Join(metadataDir, "intake", id))
+	if got := spoolStatus(t, root); got != want {
+		t.Fatalf("status:\n%s\nwant:\n%s", got, want)
+	}
+	if data, err := os.ReadFile(filepath.Join(staged, "job.yaml")); err != nil || string(data) != yaml {
+		t.Fatalf("status changed or moved the job file: %q, %v", data, err)
+	}
+	if entries, err := os.ReadDir(empty); err != nil || len(entries) != 0 {
+		t.Fatalf("status changed the empty wrapper: %v, %v", entries, err)
+	}
+	assertAbsent(t, filepath.Join(w.processing, id))
 }
 
 func TestWriteStatusDoesNotPublishFinishedAttempt(t *testing.T) {

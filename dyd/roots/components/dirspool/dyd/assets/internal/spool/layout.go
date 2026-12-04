@@ -9,13 +9,14 @@ import (
 
 type layout struct {
 	inbox, processing, outbox string
-	publication               string
+	intake, publication       string
 }
 
 func layoutAt(root string) layout {
 	return layout{
 		inbox: filepath.Join(root, "inbox"), processing: filepath.Join(root, "processing"),
-		outbox: filepath.Join(root, "outbox"), publication: filepath.Join(root, metadataDir, "publication"),
+		outbox: filepath.Join(root, "outbox"), intake: filepath.Join(root, metadataDir, "intake"),
+		publication: filepath.Join(root, metadataDir, "publication"),
 	}
 }
 
@@ -111,6 +112,11 @@ func (l layout) commitPublication(record jobStatus) error {
 	}
 	if record.Outcome == "rejected" {
 		if err := syncDir(l.inbox); err != nil {
+			return err
+		}
+		// A wrapped file came from private intake rather than the inbox.
+		// Sync both possible source parents when resuming a rejection.
+		if err := syncDir(l.intake); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}

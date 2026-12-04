@@ -56,6 +56,10 @@ func (l layout) statusRows() ([]statusRow, error) {
 	if err != nil {
 		return nil, err
 	}
+	intake, err := readOptionalDir(l.intake)
+	if err != nil {
+		return nil, err
+	}
 	processing, err := readOptionalDir(l.processing)
 	if err != nil {
 		return nil, err
@@ -96,8 +100,26 @@ func (l layout) statusRows() ([]statusRow, error) {
 		}
 		rows = append(rows, row)
 	}
+	for _, entry := range intake {
+		id := entry.Name()
+		if !entry.IsDir() || completed[id] {
+			continue
+		}
+		// An empty wrapper has not claimed a file yet. A populated wrapper
+		// may also have moved to processing or outbox during this scan.
+		present, err := entryExists(filepath.Join(l.intake, id, "job.yaml"))
+		if err != nil {
+			return nil, err
+		}
+		if present {
+			rows = append(rows, statusRow{
+				jobStatus: jobStatus{JobID: id, State: "pending"},
+				path:      filepath.Join(metadataDir, "intake", id), hint: "awaiting intake",
+			})
+		}
+	}
 	for _, entry := range inbox {
-		if !entry.IsDir() {
+		if _, ok := submissionName(entry.Name(), entry.Type()); !ok {
 			continue
 		}
 		// Intake may already have moved a submission seen in the first scan.
@@ -108,7 +130,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 		if err != nil {
 			return nil, err
 		}
-		if info.IsDir() {
+		if _, ok := submissionName(info.Name(), info.Mode()); ok {
 			rows = append(rows, statusRow{
 				jobStatus: jobStatus{State: "pending"},
 				path:      filepath.Join("inbox", entry.Name()), hint: "awaiting intake",

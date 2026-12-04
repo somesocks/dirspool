@@ -1,0 +1,51 @@
+#!/bin/sh
+set -eu
+
+fail() {
+    printf 'Standalone job E2E: %s\n' "$*" >&2
+    exit 1
+}
+
+root=$(mktemp -d "${TMPDIR:-/tmp}/dirspool-file-job.XXXXXXXX")
+trap 'rm -rf "$root"' 0
+spool="$root/spool"
+mkdir -p "$spool/inbox"
+cat > "$root/example.job.yaml" <<'YAML'
+command:
+  - echo
+  - standalone job
+YAML
+printf '%s\n' 'command: []' > "$root/invalid.job.yaml"
+cp "$root/example.job.yaml" "$root/unrelated.yaml"
+cp "$root/invalid.job.yaml" "$root/invalid-original.yaml"
+
+dirspool validate "$root/example.job.yaml" | grep -Fq 'Valid project: 1 task.' || fail 'preflight did not accept the file'
+if dirspool validate "$root/invalid.job.yaml" > /dev/null 2>&1; then
+    fail 'preflight accepted the invalid job'
+fi
+cmp -s "$root/unrelated.yaml" "$root/example.job.yaml" || fail 'preflight changed the file'
+ln -s "$root/unrelated.yaml" "$spool/inbox/link.job.yaml"
+if dirspool validate "$spool/inbox/link.job.yaml" > /dev/null 2>&1; then
+    fail 'preflight accepted a symlink'
+fi
+mv "$root/example.job.yaml" "$root/invalid.job.yaml" "$spool/inbox/"
+cp "$root/unrelated.yaml" "$spool/inbox/unrelated.yaml"
+status=$(dirspool status "$spool")
+printf '%s\n' "$status" | grep -Fxq 'Pending (2)' || fail 'status did not recognize both file submissions'
+printf '%s\n' "$status" | grep -Fq 'inbox/example.job.yaml' || fail 'status did not name the pending file'
+
+dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'worker failed to drain'
+set -- "$spool/processing/"*-example
+[ "$#" -eq 1 ] && [ -d "$1" ] || fail 'expected a job directory named from the file'
+project=$1
+cmp -s "$root/unrelated.yaml" "$project/job.yaml" || fail 'job.yaml was changed'
+grep -Fxq 'standalone job' "$project/.dirspool/tasks/default/attempts/0001/stdout.log" || fail 'command did not run'
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"succeeded"' "$spool/outbox/${project##*/}/status.json" || fail 'job did not succeed'
+set -- "$spool/outbox/"*-invalid
+[ "$#" -eq 1 ] && [ -d "$1" ] || fail 'invalid file did not publish an outcome'
+grep -Eq '"outcome"[[:space:]]*:[[:space:]]*"rejected"' "$1/status.json" || fail 'invalid file was not rejected'
+cmp -s "$root/invalid-original.yaml" "$1/project/job.yaml" || fail 'rejected job.yaml was not preserved'
+[ ! -e "$spool/inbox/example.job.yaml" ] && [ ! -e "$spool/inbox/invalid.job.yaml" ] || fail 'consumed job files remain in the inbox'
+[ -L "$spool/inbox/link.job.yaml" ] && [ -f "$spool/inbox/unrelated.yaml" ] || fail 'unrelated entries were moved'
+
+printf '%s\n' 'Dirspool standalone job E2E passed'

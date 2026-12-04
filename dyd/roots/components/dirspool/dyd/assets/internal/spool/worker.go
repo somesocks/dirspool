@@ -119,10 +119,10 @@ func (w worker) register(ctx context.Context, previous map[string]error) (map[st
 		if err := ctx.Err(); err != nil {
 			return previous, err
 		}
-		if !entry.IsDir() {
+		name := entry.Name()
+		if _, ok := submissionName(name, entry.Type()); !ok {
 			continue
 		}
-		name := entry.Name()
 		if err := w.registerOne(name); err != nil {
 			var invalid *submissionError
 			if !errors.As(err, &invalid) {
@@ -142,19 +142,42 @@ func (w worker) register(ctx context.Context, previous map[string]error) (map[st
 	return issues, nil
 }
 
-// Submission errors leave the directory intact and do not prevent other
+// Submission errors leave the inbox entry intact and do not prevent other
 // submissions from being processed. Durability errors stop the worker.
 type submissionError struct{ error }
 
 func (w worker) registerOne(name string) error {
 	source := filepath.Join(w.inbox, name)
+	info, err := os.Lstat(source)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	base, ok := submissionName(name, info.Mode())
+	if !ok {
+		return nil
+	}
 	creation, err := birthTime(source)
 	if err != nil {
 		return &submissionError{err}
 	}
-	id := creation.UTC().Format("2006.01.02-15.04.05") + "-" + name
-	p := newProject(w.processing, id)
-	for _, path := range []string{p.dir, filepath.Join(w.outbox, id)} {
+	id := creation.UTC().Format("2006.01.02-15.04.05") + "-" + base
+	if err := w.checkJobID(id); err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		source, err = w.stageJobFile(id, source)
+		if err != nil {
+			return err
+		}
+	}
+	return w.registerProject(id, source, "inbox/"+name)
+}
+
+func (w worker) checkJobID(id string) error {
+	for _, path := range []string{filepath.Join(w.processing, id), filepath.Join(w.outbox, id)} {
 		exists, err := entryExists(path)
 		if errors.Is(err, unix.ENAMETOOLONG) {
 			return &submissionError{fmt.Errorf("job ID is too long: %s", id)}
@@ -166,7 +189,20 @@ func (w worker) registerOne(name string) error {
 			return &submissionError{fmt.Errorf("job ID collision: %s", id)}
 		}
 	}
+	return nil
+}
 
+func (w worker) registerProject(id, source, label string) error {
+	sourceParent := filepath.Dir(source)
+	if sourceParent == w.intake {
+		// Make the move from the inbox durable before moving the wrapper.
+		if err := syncDir(source); err != nil {
+			return err
+		}
+		if err := syncDir(w.inbox); err != nil {
+			return err
+		}
+	}
 	def, rejection := LoadSubmission(source)
 	if rejection != nil {
 		var invalid *projectRejection
@@ -180,16 +216,17 @@ func (w worker) registerOne(name string) error {
 		if err := w.publishRejection(id, source, rejection.Error()); err != nil {
 			return err
 		}
-		fmt.Fprintf(w.diagnostics, "rejected inbox/%s: %s; saved at outbox/%s\n", name, rejection, id)
+		fmt.Fprintf(w.diagnostics, "rejected %s: %s; saved at outbox/%s\n", label, rejection, id)
 		return nil
 	}
+	p := newProject(w.processing, id)
 	if err := renameNoReplace(source, p.dir); err != nil {
-		if errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY) {
+		if sourceParent == w.inbox && (errors.Is(err, unix.EEXIST) || errors.Is(err, unix.ENOTEMPTY)) {
 			return &submissionError{fmt.Errorf("job ID collision: %s", id)}
 		}
 		return fmt.Errorf("no-replace rename into processing: %w", err)
 	}
-	if err := errors.Join(syncDir(w.processing), syncDir(w.inbox)); err != nil {
+	if err := errors.Join(syncDir(w.processing), syncDir(sourceParent)); err != nil {
 		return err
 	}
 	return p.saveManifest(def)

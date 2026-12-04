@@ -1,6 +1,6 @@
 # Dirspool
 
-Dirspool is a filesystem-based job queue manager for Linux and macOS. Jobs are submitted by placing a directory containing a `job.yaml` file in the Dirspool inbox. Dirspool runs queued jobs and publishes their outcomes to the outbox. Jobs support resource limits, configurable retries, and parameter matrices.
+Dirspool is a filesystem-based job queue manager for Linux and macOS. Jobs are submitted by placing a directory containing `job.yaml` or a standalone `NAME.job.yaml` file in the Dirspool inbox. Dirspool runs queued jobs and publishes their outcomes to the outbox. Jobs support resource limits, configurable retries, and parameter matrices.
 
 ## Install
 
@@ -24,7 +24,7 @@ The job and all resources should be fully prepared before moving it into the inb
 
 ## Job definition
 
-A job is a directory containing `job.yaml` and any scripts or inputs the command needs. For example:
+Submit a standalone `NAME.job.yaml` file or bundle `job.yaml` with any scripts and inputs in a directory. Dirspool wraps standalone files in a job directory at intake. Here’s a job that includes a script:
 
 ```text
 simulation/
@@ -78,7 +78,7 @@ matrix:
 | Command | What it does |
 | --- | --- |
 | `dirspool run SPOOL` | Run the worker in the foreground and wait for submissions. Add `--until-empty` to drain the spool and exit. |
-| `dirspool validate PROJECT` | Check a project before submitting it, without running it. |
+| `dirspool validate SUBMISSION` | Check a job directory or `NAME.job.yaml` file without running it. |
 | `dirspool status SPOOL` | Show pending jobs, active jobs, and completed outcomes. |
 | `dirspool cancel SPOOL JOB_ID` | Request cancellation of an accepted job. |
 | `dirspool retry SPOOL JOB_ID` | Resubmit a completed job as a new job. |

@@ -111,6 +111,9 @@ type completion struct {
 func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	if err := w.resumeIntake(ctx); err != nil {
+		return fmt.Errorf("resume file intake: %w", err)
+	}
 	poll := time.NewTicker(reconcileInterval)
 	defer poll.Stop()
 

@@ -24,7 +24,7 @@ const usage = `Dirspool - a filesystem-native local compute spooler
 
 Usage: dirspool [--help | --version]
        dirspool run SPOOL [OPTIONS]
-       dirspool validate PROJECT
+       dirspool validate SUBMISSION
        dirspool status SPOOL
        dirspool cancel SPOOL JOB_ID
        dirspool retry SPOOL JOB_ID
@@ -67,7 +67,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 func runValidate(args []string, stdout, stderr io.Writer) int {
-	const validateUsage = "Usage: dirspool validate PROJECT\n"
+	const validateUsage = "Usage: dirspool validate SUBMISSION\n"
 	if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
 		fmt.Fprint(stdout, validateUsage)
 		return 0
