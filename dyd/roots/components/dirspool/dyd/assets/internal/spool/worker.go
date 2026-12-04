@@ -177,7 +177,7 @@ func jobIDAtClaim(name string, at time.Time) string {
 }
 
 func (w worker) checkJobID(id string) error {
-	for _, path := range []string{filepath.Join(w.processing, id), w.deliveryDir(id)} {
+	for _, path := range []string{filepath.Join(w.processing, id), w.deliveryDir(id), w.intakeGate(id)} {
 		exists, err := entryExists(path)
 		if errors.Is(err, unix.ENAMETOOLONG) {
 			return &submissionError{fmt.Errorf("job ID is too long: %s", id)}
@@ -210,13 +210,16 @@ func (w worker) registerLegacyFile(ctx context.Context, id string) error {
 	} else if !w.limits.Fits(def.Resources) {
 		rejection = w.limitError(def.Resources)
 	}
+	if err := w.holdIntakeGate(id); err != nil {
+		return err
+	}
 	if rejection != nil {
 		r := jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: rejection.Error()}
 		if err := w.queueDelivery(ctx, r); err != nil {
 			return err
 		}
 		fmt.Fprintf(w.diagnostics, "rejected staged submission %s: %s; queued for delivery at %s\n", id, rejection, deliveryPath(id))
-		return nil
+		return w.releaseIntakeGate(id)
 	}
 	p := newProject(w.processing, id)
 	if err := renameNoReplace(source, p.dir); err != nil {
@@ -225,7 +228,10 @@ func (w worker) registerLegacyFile(ctx context.Context, id string) error {
 	if err := errors.Join(syncDir(w.processing), syncDir(w.intake)); err != nil {
 		return err
 	}
-	return p.saveManifest(def)
+	if err := p.saveManifest(def); err != nil {
+		return err
+	}
+	return w.releaseIntakeGate(id)
 }
 
 func now() time.Time { return time.Now().UTC() }

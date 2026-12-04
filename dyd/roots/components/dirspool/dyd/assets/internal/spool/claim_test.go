@@ -35,6 +35,9 @@ func TestResumeInboxClaim(t *testing.T) {
 					t.Fatalf("interrupted claim status: %s", got)
 				}
 			} else {
+				if err := w.holdIntakeGate(id); err != nil {
+					t.Fatal(err)
+				}
 				p := newProject(w.processing, id)
 				if err := os.MkdirAll(p.meta, 0755); err != nil {
 					t.Fatal(err)
@@ -193,6 +196,9 @@ func TestResumeRejectedClaimAfterOuttakeHandoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: "empty command", TransferID: claim.Token}
+	if err := w.holdIntakeGate(id); err != nil {
+		t.Fatal(err)
+	}
 	if err := w.queueDelivery(t.Context(), r); err != nil {
 		t.Fatal(err)
 	}

@@ -381,8 +381,10 @@ func testLayout(t *testing.T, root string) layout {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureDir(l.outbox); err != nil {
-		t.Fatal(err)
+	for _, dir := range []string{l.inbox, l.outbox} {
+		if err := ensureDir(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 	return l
 }

@@ -198,17 +198,20 @@ func TestCgroupIntentBlocksRestartWithoutResult(t *testing.T) {
 
 func TestJobCollisionLeavesInboxIntact(t *testing.T) {
 	root, p := submission(t)
-	if err := os.MkdirAll(p.dir, 0755); err != nil {
+	w := worker{layout: testLayout(t, root)}
+	if err := os.WriteFile(p.dir, []byte("occupied"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	var diagnostics strings.Builder
 	if err := runUntilEmpty(t.Context(), root, &diagnostics, serialLimits, neverRun(t)); err == nil || !strings.Contains(diagnostics.String(), "job ID collision") {
 		t.Fatalf("drain error = %v, diagnostics = %q; want collision", err, diagnostics.String())
 	}
-	if _, err := os.Stat(filepath.Join(root, "inbox", "example", "job.yaml")); err != nil {
+	if _, err := os.Stat(filepath.Join(w.inbox, "example", "job.yaml")); err != nil {
 		t.Fatal(err)
 	}
-	assertAbsent(t, filepath.Join(p.dir, "job.yaml"))
+	if data, err := os.ReadFile(p.dir); err != nil || string(data) != "occupied" {
+		t.Fatalf("existing entry was changed: %q, %v", data, err)
+	}
 }
 
 func TestRegistrationReconsidersInboxIssues(t *testing.T) {

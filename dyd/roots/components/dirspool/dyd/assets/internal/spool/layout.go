@@ -11,7 +11,8 @@ const outtakeDir = "outtake"
 
 type layout struct {
 	inbox, processing, outbox, outtake string
-	meta, intake, claims, retired      string
+	meta, intake, intakePending        string
+	claims, retired                    string
 	outboxStage, retiredOuttake        string
 }
 
@@ -21,7 +22,7 @@ func layoutAt(root string) layout {
 	outtake := filepath.Join(meta, outtakeDir)
 	return layout{
 		inbox: inbox, processing: filepath.Join(root, "processing"), outbox: outbox, outtake: outtake,
-		meta: meta, intake: filepath.Join(meta, "intake"),
+		meta: meta, intake: filepath.Join(meta, "intake"), intakePending: filepath.Join(meta, "intake-pending"),
 		claims: filepath.Join(inbox, metadataDir, "claims"), retired: filepath.Join(inbox, metadataDir, "retired"),
 		outboxStage: filepath.Join(outbox, metadataDir, "publication"), retiredOuttake: filepath.Join(outtake, metadataDir),
 	}
@@ -29,12 +30,12 @@ func layoutAt(root string) layout {
 
 func openLayout(root string) (layout, error) {
 	l := layoutAt(root)
-	for _, dir := range []string{l.inbox, l.processing, l.outtake} {
+	for _, dir := range []string{l.processing, l.outtake} {
 		if err := ensureDir(dir); err != nil {
 			return layout{}, err
 		}
 	}
-	return l, errors.Join(syncDir(l.processing), syncDir(l.inbox))
+	return l, syncDir(l.processing)
 }
 
 type jobStatus struct {

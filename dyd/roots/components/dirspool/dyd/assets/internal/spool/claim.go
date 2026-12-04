@@ -55,7 +55,7 @@ func (w worker) stageClaim(id, source string, directory bool) (inboxClaim, error
 		return inboxClaim{}, err
 	}
 	if err := renameNoReplace(source, c.payload(dir)); err != nil {
-		return inboxClaim{}, fmt.Errorf("claim inbox submission: %w", err)
+		return inboxClaim{}, &inboxIOError{fmt.Errorf("claim inbox submission: %w", err)}
 	}
 	return c, nil
 }
@@ -142,7 +142,7 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 		if err := syncDir(w.intake); err != nil {
 			return err
 		}
-		return w.retireClaim(dir)
+		return w.finishClaimRetirement(id)
 	}
 	if exists, err := existingDir(filepath.Join(w.deliveryDir(id), "project")); err != nil {
 		return err
@@ -151,7 +151,7 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 		if err != nil || r.TransferID != c.Token || r.Outcome != "rejected" {
 			return fmt.Errorf("%s: job ID collision", deliveryPath(id))
 		}
-		return w.retireClaim(dir)
+		return w.finishClaimRetirement(id)
 	}
 	if err := ensureDir(w.intake); err != nil {
 		return err
@@ -181,6 +181,11 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 			rejection = w.limitError(def.Resources)
 		}
 	}
+	// Persist the gate before exposing a processing or outtake entry. If
+	// inbox retirement fails, neither execution nor delivery may consume it.
+	if err := w.holdIntakeGate(id); err != nil {
+		return err
+	}
 	if rejection != nil {
 		r := jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: rejection.Error(), TransferID: c.Token}
 		if err := w.queueDelivery(ctx, r); err != nil {
@@ -207,7 +212,14 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 			return err
 		}
 	}
-	return w.retireClaim(dir)
+	return w.finishClaimRetirement(id)
+}
+
+func (w worker) finishClaimRetirement(id string) error {
+	if err := w.retireClaim(filepath.Join(w.claims, id)); err != nil {
+		return err
+	}
+	return w.releaseIntakeGate(id)
 }
 
 // stageClaimProject keeps the claim record on the inbox mount until the
@@ -255,7 +267,10 @@ func stageClaimProject(ctx context.Context, claimDir, staged string, c *inboxCla
 	if err := renameNoReplace(source, dest); err == nil {
 		return true, syncMovedClaim(ctx, claimDir, staged)
 	} else if !errors.Is(err, unix.EXDEV) {
-		return false, fmt.Errorf("move inbox payload into local intake: %w", err)
+		if errors.Is(err, os.ErrExist) {
+			return false, fmt.Errorf("move inbox payload into local intake: %w", err)
+		}
+		return false, &inboxIOError{fmt.Errorf("move inbox payload into local intake: %w", err)}
 	}
 	if c.Directory {
 		err = copyProject(ctx, source, dest, false)
@@ -282,7 +297,7 @@ func (w worker) retireClaim(dir string) error {
 	// Rename before deleting, so a partially deleted claim is never read
 	// as an uncommitted submission on restart.
 	if err := renameNoReplace(dir, w.retired); err != nil {
-		return err
+		return &inboxIOError{fmt.Errorf("retire inbox claim: %w", err)}
 	}
 	return w.cleanRetiredClaim()
 }

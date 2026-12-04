@@ -69,15 +69,23 @@ func copyProject(ctx context.Context, source, dest string, omitMetadata bool) er
 	if !info.IsDir() {
 		return fmt.Errorf("%s is not a project directory", source)
 	}
-	mount, err := mountIdentity(filepath.Dir(source))
+	mount, err := transferMount(filepath.Dir(source))
 	if err != nil {
 		return err
 	}
 	return copyProjectDir(ctx, source, dest, info, omitMetadata, mount)
 }
 
+func transferMount(path string) (uint64, error) {
+	mount, err := mountIdentity(path)
+	if err != nil {
+		return 0, &os.PathError{Op: "identify mount", Path: path, Err: err}
+	}
+	return mount, nil
+}
+
 func checkMount(path string, want uint64) error {
-	got, err := mountIdentity(path)
+	got, err := transferMount(path)
 	if err != nil {
 		return err
 	}
@@ -184,7 +192,7 @@ func removeCopiedTree(path string) error {
 	if exists, err := entryExists(path); err != nil || !exists {
 		return err
 	}
-	mount, err := mountIdentity(filepath.Dir(path))
+	mount, err := transferMount(filepath.Dir(path))
 	if err != nil {
 		return err
 	}

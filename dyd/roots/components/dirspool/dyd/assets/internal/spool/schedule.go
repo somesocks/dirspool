@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"dirspool/internal/resources"
@@ -16,6 +18,7 @@ import (
 
 const (
 	reconcileInterval     = 250 * time.Millisecond
+	intakeRetryInterval   = time.Second
 	deliveryRetryInterval = 5 * time.Second
 )
 
@@ -109,6 +112,23 @@ type completion struct {
 	err  error
 }
 
+type intakeResult struct {
+	issues map[string]error
+	err    error
+}
+
+// Diagnostics may now be written by both intake and the scheduler.
+type diagnosticWriter struct {
+	mu  sync.Mutex
+	out io.Writer
+}
+
+func (w *diagnosticWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.out.Write(p)
+}
+
 type deliveryResult struct {
 	id  string
 	err error
@@ -133,6 +153,11 @@ func (l layout) nextDelivery(failures map[string]deliveryFailure, untilEmpty boo
 		if !entry.IsDir() || !validJobID(id) {
 			return "", fmt.Errorf("invalid local outtake entry %s", id)
 		}
+		if held, err := entryExists(l.intakeGate(id)); err != nil {
+			return "", err
+		} else if held {
+			continue
+		}
 		if failed, ok := failures[id]; !ok || (!untilEmpty && !at.Before(failed.retryAt)) {
 			return id, nil
 		}
@@ -144,18 +169,16 @@ func (l layout) nextDelivery(failures map[string]deliveryFailure, untilEmpty boo
 // reports completion only after backend cleanup and persistence have finished.
 func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
-	if err := w.resumeClaims(ctx); err != nil {
-		return fmt.Errorf("resume inbox transfer: %w", err)
-	}
-	if err := w.resumeIntake(ctx); err != nil {
-		return fmt.Errorf("resume file intake: %w", err)
-	}
+	w.diagnostics = &diagnosticWriter{out: w.diagnostics}
 	poll := time.NewTicker(reconcileInterval)
 	defer poll.Stop()
 
 	q := queue{seen: make(map[string]bool), jobs: make(map[string]*queuedJob)}
 	var inboxIssues map[string]error
+	var intake <-chan intakeResult
+	var inboxErr error
+	var intakeRetryAt time.Time
+	scanInbox, reconcileInbox := true, true
 	capacity := reservations{free: w.limits}
 	completed := make(chan completion)
 	active := 0
@@ -163,6 +186,9 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 	failures := make(map[string]deliveryFailure)
 	defer func() {
 		cancel()
+		if intake != nil {
+			<-intake // Retain the spool lock until inbox mutations have stopped.
+		}
 		if delivery != nil {
 			<-delivery // Join the transfer before releasing the spool lock.
 		}
@@ -189,6 +215,7 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 	}
 	finish := func(c completion) {
 		active--
+		scanInbox = true // Recheck submissions that arrived while work ran.
 		next := c.next.status
 		if c.err == nil {
 			w.removeSettledCgroup(c.task, c.next)
@@ -233,11 +260,15 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 
 		admissionTime := now()
 		if stopErr == nil {
-			err := ctx.Err()
-			if err == nil {
-				inboxIssues, err = w.register(ctx, inboxIssues)
+			if scanInbox && intake == nil && (!untilEmpty || inboxErr == nil) && !admissionTime.Before(intakeRetryAt) && ctx.Err() == nil {
+				done := make(chan intakeResult, 1)
+				intake, scanInbox = done, false
+				go func(previous map[string]error, recoverClaims bool) {
+					issues, err := w.intakePass(ctx, previous, recoverClaims)
+					done <- intakeResult{issues, err}
+				}(inboxIssues, reconcileInbox)
 			}
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				stop(err)
 			} else if ordered, err := w.discover(ctx, &q); err != nil {
 				stop(err)
@@ -277,7 +308,11 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 			}
 		}
 		pending := q.hasPending()
-		if active == 0 && (stopErr != nil || (untilEmpty && !pending && delivery == nil)) {
+		drained := untilEmpty && !pending && delivery == nil && intake == nil && (!scanInbox || inboxErr != nil)
+		if active == 0 && (stopErr != nil || drained) {
+			if inboxErr != nil {
+				stopErr = errors.Join(stopErr, fmt.Errorf("could not drain inbox: %w", inboxErr))
+			}
 			if len(inboxIssues) != 0 {
 				stopErr = errors.Join(stopErr, fmt.Errorf("%d inbox submission(s) could not be registered", len(inboxIssues)))
 			}
@@ -304,6 +339,22 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 		select {
 		case c := <-completed:
 			finish(c)
+		case result := <-intake:
+			intake, inboxIssues = nil, result.issues
+			switch {
+			case result.err == nil:
+				inboxErr, reconcileInbox = nil, false
+			case ctx.Err() != nil:
+				stop(ctx.Err())
+			case w.inboxUnavailable(result.err):
+				if inboxErr == nil || inboxErr.Error() != result.err.Error() {
+					fmt.Fprintf(w.diagnostics, "inbox: intake paused: %v\n", result.err)
+				}
+				inboxErr, reconcileInbox, scanInbox = result.err, true, true
+				intakeRetryAt = now().Add(intakeRetryInterval)
+			default:
+				stop(result.err)
+			}
 		case result := <-delivery:
 			delivery = nil
 			if result.err == nil {
@@ -320,6 +371,9 @@ func (w worker) schedule(parent context.Context, untilEmpty bool) error {
 			// At least one retry was delayed when this pass started.
 		case <-poll.C:
 			// Notice submissions and cancellation, including when idle.
+			if intake == nil {
+				scanInbox = true
+			}
 		}
 		if timer != nil {
 			timer.Stop()
@@ -400,6 +454,11 @@ func (w worker) discover(ctx context.Context, q *queue) ([]*queuedJob, error) {
 			continue
 		}
 		if q.seen[id] {
+			continue
+		}
+		if held, err := entryExists(w.intakeGate(id)); err != nil {
+			return nil, err
+		} else if held {
 			continue
 		}
 		p := newProject(w.processing, id)
