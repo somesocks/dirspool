@@ -10,13 +10,68 @@ Check [GitHub Releases](https://github.com/somesocks/dirspool/releases) for preb
 
 ```sh
 mkdir -p hello spool/inbox
-printf '%s\n' 'command: [echo, hello]' > hello/job.yaml
+cat > hello/job.yaml <<'YAML'
+command:
+  - echo
+  - hello
+YAML
 mv hello spool/inbox/
 dirspool run spool --until-empty
 dirspool status spool
 ```
 
-The job and all resources should be fully prepared before moving it into the inbox. See the [job definition](docs/dirspool-spec.md#4-job-definition) for configuring your own jobs.
+The job and all resources should be fully prepared before moving it into the inbox.
+
+## Job definition
+
+A job is a directory containing `job.yaml` and any scripts or inputs the command needs. For example:
+
+```text
+simulation/
+  job.yaml
+  run.sh
+```
+
+```yaml
+command:
+  - sh
+  - -c
+  - 'exec sh "$DIRSPOOL_PROJECT_DIR/run.sh"'
+env:
+  OMP_NUM_THREADS: "1"
+resources:
+  cpu: 1
+  memory: 512MiB
+limits:
+  concurrency: 2
+  cpu: 2
+  memory: 1GiB
+timeout: 2h
+retries: 2
+retry_delay: 30s
+matrix:
+  dimensions:
+    MODE:
+      - fast
+      - slow
+    SEED:
+      - "1"
+      - "2"
+      - "3"
+  include:
+    - SEED:
+        - "1"
+        - "2"
+  exclude:
+    - MODE: slow
+      SEED: "2"
+```
+
+- **`command`** is the only required field. It’s a list of the program and its arguments, not a shell command string. Each task starts in its own work directory; use `DIRSPOOL_PROJECT_DIR` to find the submitted files.
+- **`env`** sets environment variables for every task. Values must be strings.
+- **`resources`** requests CPU and memory per task (default: one CPU and 1 GiB). **`limits`** caps concurrency, total CPU, or total memory across the job’s running tasks.
+- **`timeout`** limits each attempt’s runtime. **`retries`** sets the number of additional attempts per task, and **`retry_delay`** sets the minimum wait before a retry. By default there’s no timeout and no retry.
+- **`matrix`** runs one task per selected combination of dimension values, or one task if omitted. Dimensions become environment variables; quote numeric-looking values so YAML reads them as strings. Each selector matches all dimensions it lists and accepts either one string or a list of strings per dimension. If `include` is omitted or empty, all combinations are eligible; `exclude` always wins. The example runs `fast` with seeds `1` and `2`, and `slow` with seed `1`.
 
 ## Command reference
 
