@@ -64,7 +64,7 @@ func (w worker) resumeClaims(ctx context.Context) error {
 	if exists, err := existingDir(w.claims); err != nil || !exists {
 		return err
 	}
-	if err := w.cleanRetiredClaim(); err != nil {
+	if err := w.cleanInboxTrash(); err != nil {
 		return err
 	}
 	entries, err := os.ReadDir(w.claims)
@@ -296,21 +296,21 @@ func syncMovedClaim(ctx context.Context, claimDir, staged string) error {
 func (w worker) retireClaim(dir string) error {
 	// Rename before deleting, so a partially deleted claim is never read
 	// as an uncommitted submission on restart.
-	if err := renameNoReplace(dir, w.retired); err != nil {
+	if err := renameNoReplace(dir, w.inboxTrash); err != nil {
 		return &inboxIOError{fmt.Errorf("retire inbox claim: %w", err)}
 	}
-	return w.cleanRetiredClaim()
+	return w.cleanInboxTrash()
 }
 
-func (w worker) cleanRetiredClaim() error {
-	if err := syncDir(filepath.Dir(w.retired)); err != nil {
+func (w worker) cleanInboxTrash() error {
+	if err := syncDir(filepath.Dir(w.inboxTrash)); err != nil {
 		return err
 	}
 	if err := syncDir(w.claims); err != nil {
 		return err
 	}
-	if err := removeCopiedTree(w.retired); err != nil {
+	if err := removeCopiedTree(w.inboxTrash); err != nil {
 		return err
 	}
-	return syncDir(filepath.Dir(w.retired))
+	return syncDir(filepath.Dir(w.inboxTrash))
 }

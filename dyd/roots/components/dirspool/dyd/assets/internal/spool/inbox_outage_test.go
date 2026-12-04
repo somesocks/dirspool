@@ -35,7 +35,7 @@ func TestInboxUnavailableOnRestartDrainsAcceptedWork(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Simulate failure retiring the claim, after its local commit.
-			if err := os.Mkdir(w.retired, 0755); err != nil {
+			if err := os.Mkdir(w.inboxTrash, 0755); err != nil {
 				t.Fatal(err)
 			}
 			if err := w.finishClaim(t.Context(), id, claim); !w.inboxUnavailable(err) {

@@ -12,7 +12,7 @@ import (
 )
 
 func TestResumeInboxClaim(t *testing.T) {
-	for _, phase := range []string{"partial-copy", "committed", "retired"} {
+	for _, phase := range []string{"partial-copy", "committed", "in-trash"} {
 		t.Run(phase, func(t *testing.T) {
 			root := t.TempDir()
 			w := worker{layout: testLayout(t, root), limits: serialLimits, diagnostics: io.Discard}
@@ -23,6 +23,7 @@ func TestResumeInboxClaim(t *testing.T) {
 				t.Fatal(err)
 			}
 			claimDir := filepath.Join(w.claims, id)
+			trash := filepath.Join(w.inbox, metadataDir, "trash")
 			if phase == "partial-copy" {
 				partial := filepath.Join(w.intake, id)
 				if err := os.MkdirAll(partial, 0755); err != nil {
@@ -51,11 +52,11 @@ func TestResumeInboxClaim(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(p.dir, "job.yaml"), []byte(definition), 0644); err != nil {
 					t.Fatal(err)
 				}
-				if phase == "retired" {
-					if err := renameNoReplace(claimDir, w.retired); err != nil {
+				if phase == "in-trash" {
+					if err := renameNoReplace(claimDir, trash); err != nil {
 						t.Fatal(err)
 					}
-					if err := os.Remove(filepath.Join(w.retired, "claim.json")); err != nil {
+					if err := os.Remove(filepath.Join(trash, "claim.json")); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -90,7 +91,7 @@ func TestResumeInboxClaim(t *testing.T) {
 				t.Fatalf("started %d attempts; want exactly one", calls)
 			}
 			assertCompletion(t, root, id, "succeeded")
-			for _, path := range []string{source, claimDir, w.retired, filepath.Join(w.processing, id), filepath.Join(w.intake, id)} {
+			for _, path := range []string{source, claimDir, trash, filepath.Join(w.processing, id), filepath.Join(w.intake, id)} {
 				assertAbsent(t, path)
 			}
 			if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, neverRun(t)); err != nil {

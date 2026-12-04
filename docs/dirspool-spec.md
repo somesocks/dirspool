@@ -44,7 +44,7 @@ spool/
 
 Prepare a submission outside the visible inbox, finish all writes, then atomically rename it into `inbox/` on the inbox filesystem. A submission is a project directory or a regular file named `NAME.job.yaml`. Wrap a standalone file as `job.yaml` in a new project directory; do not bring in neighboring files. Finish interrupted wrapping before accepting new inbox entries. A user-managed `staging/` directory is optional, not part of the spool protocol. No READY marker. Do not copy directly into `inbox/` or overwrite an existing submission.
 
-`inbox/.dirspool/` is reserved for Dirspool’s intake state. Do not put submissions or other user files there.
+`inbox/.dirspool/` is reserved for Dirspool’s intake state. Do not put submissions or other user files there. The worker renames a claim that is safe to remove to `inbox/.dirspool/trash/` before deleting it. Restart finishes that deletion without importing the claim again.
 
 The worker considers submissions present at startup and those arriving while it is active. It assigns an ID when claiming the submission by rename on the inbox filesystem. That ID stays the same if intake resumes after a restart.
 

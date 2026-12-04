@@ -16,7 +16,7 @@ const (
 type layout struct {
 	inbox, processing, outbox, outtake string
 	meta, intake, intakePending        string
-	claims, retired                    string
+	claims, inboxTrash                 string
 	outboxStage, retiredOuttake        string
 }
 
@@ -30,7 +30,7 @@ func layoutFor(inbox, processing, outbox string) layout {
 	return layout{
 		inbox: inbox, processing: processing, outbox: outbox, outtake: outtake,
 		meta: meta, intake: filepath.Join(meta, "intake"), intakePending: filepath.Join(meta, "intake-pending"),
-		claims: filepath.Join(inbox, metadataDir, "claims"), retired: filepath.Join(inbox, metadataDir, "retired"),
+		claims: filepath.Join(inbox, metadataDir, "claims"), inboxTrash: filepath.Join(inbox, metadataDir, "trash"),
 		outboxStage: filepath.Join(outbox, metadataDir, "publication"), retiredOuttake: filepath.Join(outtake, metadataDir),
 	}
 }
