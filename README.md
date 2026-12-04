@@ -20,11 +20,35 @@ dirspool run spool --until-empty
 dirspool status spool
 ```
 
-The job and all resources should be fully prepared before moving it into the inbox.
+Prepare the job and all its inputs outside `inbox/`, on the same filesystem. Once it’s ready, rename it into `inbox/` atomically; don’t copy it there while the worker is running.
 
 ## How Dirspool works
 
-The worker takes `hello` from the inbox, gives it a job ID based on the time it was claimed, and puts it in `processing/`. It runs the job when its resource requests fit. Once the job finishes, the worker queues the project for delivery to the outbox, including its outputs and logs:
+Here’s what the `hello` job from the quickstart looks like at each stage. The trees show where to find the project, not the worker’s private staging directories.
+
+**Submitted.** The job is ready to be picked up from `inbox/`. You can also submit a standalone `inbox/hello.job.yaml` instead of a directory.
+
+```text
+spool/
+  inbox/
+    hello/
+      job.yaml
+  processing/
+  outbox/
+```
+
+**Accepted.** The worker takes the submission out of the inbox and assigns it a job ID based on when it was claimed. The project stays at that path in `processing/` while it waits for resources, runs, or retries.
+
+```text
+spool/
+  inbox/
+  processing/
+    2026.01.20-12.24.59-hello/
+      job.yaml
+  outbox/
+```
+
+**Delivered.** When the job is finished and its result is published, the outbox entry contains the outcome and the complete project, including outputs and logs.
 
 ```text
 spool/
@@ -35,11 +59,12 @@ spool/
       status.json
       project/
         job.yaml
-        .dirspool/
-          tasks/default/attempts/0001/stdout.log
+        .dirspool/tasks/default/attempts/0001/stdout.log
 ```
 
-If the inbox is unavailable, the worker pauses intake and keeps running accepted jobs. If delivery fails, the worker keeps the project locally and other jobs keep running. Retrying delivery doesn’t rerun the job. The outbox holds the completed project itself, not a link back to the worker. You can mount `spool/inbox`, `spool/processing`, and `spool/outbox` on separate filesystems. Keep `processing/` on a local filesystem.
+If the inbox is unavailable, the worker pauses intake and keeps running accepted jobs. If delivery fails, the worker keeps the project locally and other jobs keep running. Retrying delivery doesn’t rerun the job. The outbox holds the completed project itself, not a link back to the worker.
+
+You can mount `spool/inbox`, `spool/processing`, and `spool/outbox` on separate filesystems. Keep `processing/` on a local filesystem and don’t replace the mounts during use or recovery. Leave `.dirspool/` directories to the worker. See the [filesystem protocol](docs/dirspool-spec.md#3-filesystem-submission-and-identity) for details.
 
 ## Job definition
 
