@@ -77,6 +77,11 @@ rm "$spool/outbox/$id/foreign"
 rmdir "$spool/outbox/$id"
 dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'restart did not deliver the completed project'
 [ ! -e "$spool/.dirspool/outtake/$id" ] || fail 'worker left a copy in private outtake'
+if [ "$outbox_mounted" = yes ]; then
+    [ -d "$spool/outbox/.dirspool/publication" ] || fail 'cross-mount delivery did not stage a copy'
+else
+    [ ! -e "$spool/outbox/.dirspool/publication" ] || fail 'same-filesystem delivery staged a copy'
+fi
 [ -d "$spool/outbox/$id/project" ] && [ ! -L "$spool/outbox/$id/project" ] || fail 'outbox does not own the project'
 grep -Fxq output "$spool/outbox/$id/project/.dirspool/tasks/default/work/result.txt" || fail 'outbox is missing output'
 [ "$(wc -l < "$root/runs")" -eq 1 ] || fail 'restart reran the job'

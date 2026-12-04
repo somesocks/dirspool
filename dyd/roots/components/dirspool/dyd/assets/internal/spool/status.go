@@ -137,7 +137,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 		}
 		if present, err := entryExists(claim.payload(dir)); err != nil {
 			return nil, err
-		} else if present {
+		} else if present || claim.Moving {
 			known[id] = true
 			rows = append(rows, statusRow{
 				jobStatus: jobStatus{JobID: id, State: "pending"},

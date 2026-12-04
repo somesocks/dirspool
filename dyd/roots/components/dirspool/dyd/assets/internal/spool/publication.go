@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+
+	"golang.org/x/sys/unix"
 )
 
 func (l layout) deliveryDir(id string) string { return filepath.Join(l.outtake, id) }
@@ -15,12 +18,22 @@ func deliveryPath(id string) string { return filepath.Join(metadataDir, outtakeD
 
 func (l layout) deliveryRecord(id string) (jobStatus, error) {
 	var r jobStatus
-	if err := readJSON(filepath.Join(l.deliveryDir(id), "delivery.json"), &r); err != nil {
+	dir := l.deliveryDir(id)
+	err := readJSON(filepath.Join(dir, "delivery.json"), &r)
+	state := "in_progress"
+	if errors.Is(err, os.ErrNotExist) {
+		// An interrupted rename may have left the publication record
+		// prepared. In private outtake this is still an undelivered job.
+		err = readJSON(filepath.Join(dir, "status.json"), &r)
+		state = "completed"
+	}
+	if err != nil {
 		return r, err
 	}
-	if r.JobID != id || !validJobID(r.TransferID) || r.State != "in_progress" || (!acceptedOutcome(r.Outcome) && r.Outcome != "rejected") {
+	if r.JobID != id || !validJobID(r.TransferID) || r.State != state || (!acceptedOutcome(r.Outcome) && r.Outcome != "rejected") {
 		return r, fmt.Errorf("invalid outtake record for %s", id)
 	}
+	r.State = "in_progress"
 	return r, nil
 }
 
@@ -131,6 +144,20 @@ func (l layout) deliver(ctx context.Context, id string) error {
 		return err
 	}
 	if !committed {
+		if err := l.prepareDeliveryMove(ctx, r); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := renameNoReplace(l.deliveryDir(id), final); err == nil {
+			if err := syncDir(l.outbox); err != nil {
+				return err
+			}
+			return syncDir(l.outtake)
+		} else if !errors.Is(err, unix.EXDEV) {
+			return publishRenameError(id, err)
+		}
 		if err := l.copyToOutbox(ctx, stage, r); err != nil {
 			return errors.Join(err, removeCopiedTree(stage))
 		}
@@ -138,7 +165,7 @@ func (l layout) deliver(ctx context.Context, id string) error {
 			return errors.Join(err, removeCopiedTree(stage))
 		}
 		if err := renameNoReplace(stage, final); err != nil {
-			return errors.Join(fmt.Errorf("publish outbox/%s: %w", id, err), removeCopiedTree(stage))
+			return errors.Join(publishRenameError(id, err), removeCopiedTree(stage))
 		}
 	}
 	if err := errors.Join(syncDir(l.outbox), syncDir(l.outboxStage)); err != nil {
@@ -157,6 +184,42 @@ func (l layout) deliver(ctx context.Context, id string) error {
 		return err
 	}
 	return l.removeRetiredDelivery(retired)
+}
+
+// Prepare the exact public wrapper in private outtake. The status file
+// becomes authoritative only when the entire wrapper is renamed into outbox.
+func (l layout) prepareDeliveryMove(ctx context.Context, r jobStatus) error {
+	dir := l.deliveryDir(r.JobID)
+	if err := syncProject(ctx, filepath.Join(dir, "project")); err != nil {
+		return err
+	}
+	// A crash can leave commitJSON's temporary files behind. This entire
+	// wrapper will become public, so discard them before preparing it again.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), jsonTempPrefix) {
+			if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil {
+				return err
+			}
+		}
+	}
+	if err := writeJSON(filepath.Join(dir, "status.json"), r); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(dir, "delivery.json")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return syncDir(dir)
+}
+
+func publishRenameError(id string, err error) error {
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("publish outbox/%s: job ID collision: %w", id, err)
+	}
+	return fmt.Errorf("publish outbox/%s: %w", id, err)
 }
 
 func (l layout) removeRetiredDelivery(path string) error {

@@ -97,6 +97,85 @@ func TestResumeInboxClaim(t *testing.T) {
 	}
 }
 
+func TestResumeMovedInboxClaim(t *testing.T) {
+	for _, name := range []string{"example", "example.job.yaml"} {
+		for _, phase := range []string{"moved", "validated", "promoted"} {
+			t.Run(name+"/"+phase, func(t *testing.T) {
+				root := t.TempDir()
+				w := worker{layout: testLayout(t, root), limits: serialLimits, diagnostics: io.Discard, claimClock: testClaimTime}
+				id := jobIDAtClaim("example", testClaimTime())
+				source := filepath.Join(w.inbox, name)
+				directory := name == "example"
+				input := source
+				if directory {
+					if err := os.Mkdir(source, 0755); err != nil {
+						t.Fatal(err)
+					}
+					input = filepath.Join(source, "job.yaml")
+				}
+				if err := os.WriteFile(input, []byte("command: [echo, hello]\n"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				original, err := os.Stat(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				c, err := w.stageClaim(id, source, directory)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := ensureDir(w.intake); err != nil {
+					t.Fatal(err)
+				}
+				dir := filepath.Join(w.claims, id)
+				staged := newProject(w.intake, id)
+				moved, err := stageClaimProject(t.Context(), dir, staged.dir, &c)
+				if err != nil || !moved {
+					t.Fatalf("stageClaimProject: moved=%t, err=%v", moved, err)
+				}
+				assertAbsent(t, c.payload(dir))
+				assertSameFile(t, original, filepath.Join(staged.dir, "job.yaml"))
+				if phase != "moved" {
+					c.Validated = true
+					if err := writeJSON(filepath.Join(dir, "claim.json"), c); err != nil {
+						t.Fatal(err)
+					}
+					// Crash just after creating the otherwise reserved directory.
+					if err := ensureDir(staged.meta); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if phase == "promoted" {
+					if err := writeJSON(filepath.Join(staged.meta, intakeReceipt), c.Token); err != nil {
+						t.Fatal(err)
+					}
+					if err := renameNoReplace(staged.dir, filepath.Join(w.processing, id)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, succeedRunner); err != nil {
+					t.Fatal(err)
+				}
+				assertCompletion(t, root, id, "succeeded")
+				assertSameFile(t, original, filepath.Join(w.outbox, id, "project", "job.yaml"))
+				assertAbsent(t, dir)
+				assertAbsent(t, staged.dir)
+			})
+		}
+	}
+}
+
+func assertSameFile(t *testing.T, original os.FileInfo, path string) {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(original, info) {
+		t.Fatalf("%s is a copy, not the original inode", path)
+	}
+}
+
 func TestResumeRejectedClaimAfterOuttakeHandoff(t *testing.T) {
 	root := t.TempDir()
 	w := worker{layout: testLayout(t, root), diagnostics: io.Discard, limits: serialLimits}

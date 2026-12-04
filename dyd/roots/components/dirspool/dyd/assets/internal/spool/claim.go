@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"dirspool/internal/job"
+	"golang.org/x/sys/unix"
 )
 
 const intakeReceipt = "intake.json"
@@ -14,6 +17,8 @@ const intakeReceipt = "intake.json"
 type inboxClaim struct {
 	Token     string `json:"token"`
 	Directory bool   `json:"directory"`
+	Moving    bool   `json:"moving,omitempty"`    // The payload may already be in local intake.
+	Validated bool   `json:"validated,omitempty"` // A moved payload may now contain our metadata.
 }
 
 func (c inboxClaim) payload(dir string) string {
@@ -96,7 +101,7 @@ func (w worker) resumeClaims(ctx context.Context) error {
 		}
 		if exists, err := entryExists(c.payload(dir)); err != nil {
 			return err
-		} else if !exists {
+		} else if !exists && !c.Moving {
 			if err := w.retireClaim(dir); err != nil {
 				return err
 			}
@@ -111,8 +116,14 @@ func (w worker) resumeClaims(ctx context.Context) error {
 
 func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error {
 	dir := filepath.Join(w.claims, id)
-	if err := syncDir(dir); err != nil {
+	if present, err := entryExists(c.payload(dir)); err != nil {
 		return err
+	} else if present {
+		// Make the initial inbox claim durable before advancing it. If the
+		// payload already moved to intake, sync that destination first.
+		if err := syncDir(dir); err != nil {
+			return err
+		}
 	}
 	if err := syncDir(w.inbox); err != nil {
 		return err
@@ -146,43 +157,29 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 		return err
 	}
 	staged := newProject(w.intake, id)
-	if err := removeCopiedTree(staged.dir); err != nil {
+	moved, err := stageClaimProject(ctx, dir, staged.dir, &c)
+	if err != nil {
 		return err
 	}
-	source := c.payload(dir)
-	if c.Directory {
-		if err := copyProject(ctx, source, staged.dir, false); err != nil {
-			return err
+	var def job.Definition
+	var rejection error
+	if moved && c.Validated {
+		// Intake may already have created its reserved .dirspool directory.
+		// The claim proves this project passed validation before that write.
+		def, err = job.Load(filepath.Join(staged.dir, "job.yaml"))
+		if err != nil {
+			return fmt.Errorf("resume validated claim %s: %w", id, err)
 		}
 	} else {
-		info, err := os.Lstat(source)
-		if err != nil {
-			return err
+		def, rejection = LoadSubmission(staged.dir)
+		if rejection != nil {
+			var invalid *projectRejection
+			if !errors.As(rejection, &invalid) {
+				return rejection
+			}
+		} else if !w.limits.Fits(def.Resources) {
+			rejection = w.limitError(def.Resources)
 		}
-		if !info.Mode().IsRegular() {
-			return fmt.Errorf("claimed job %s is not a regular file", id)
-		}
-		if err := ensureDir(staged.dir); err != nil {
-			return err
-		}
-		if err := copyProjectFile(ctx, source, filepath.Join(staged.dir, "job.yaml"), info); err != nil {
-			return err
-		}
-	}
-	if err := syncDir(staged.dir); err != nil {
-		return err
-	}
-	if err := syncDir(w.intake); err != nil {
-		return err
-	}
-	def, rejection := LoadSubmission(staged.dir)
-	if rejection != nil {
-		var invalid *projectRejection
-		if !errors.As(rejection, &invalid) {
-			return rejection
-		}
-	} else if !w.limits.Fits(def.Resources) {
-		rejection = w.limitError(def.Resources)
 	}
 	if rejection != nil {
 		r := jobStatus{JobID: id, State: "completed", Outcome: "rejected", Message: rejection.Error(), TransferID: c.Token}
@@ -191,6 +188,12 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 		}
 		fmt.Fprintf(w.diagnostics, "rejected submission %s: %s; queued for delivery at %s\n", id, rejection, deliveryPath(id))
 	} else {
+		if moved && !c.Validated {
+			c.Validated = true
+			if err := writeJSON(filepath.Join(dir, "claim.json"), c); err != nil {
+				return err
+			}
+		}
 		if err := staged.saveManifest(def); err != nil {
 			return err
 		}
@@ -205,6 +208,74 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 		}
 	}
 	return w.retireClaim(dir)
+}
+
+// stageClaimProject keeps the claim record on the inbox mount until the
+// local commit. A missing source with a move intent means the local stage
+// holds the only copy; never clear it as an interrupted cross-mount copy.
+func stageClaimProject(ctx context.Context, claimDir, staged string, c *inboxClaim) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	source := c.payload(claimDir)
+	dest := staged
+	if !c.Directory {
+		dest = filepath.Join(staged, "job.yaml")
+	}
+	info, err := os.Lstat(source)
+	if errors.Is(err, os.ErrNotExist) && c.Moving {
+		info, err = os.Lstat(dest)
+		if err != nil {
+			return false, fmt.Errorf("locate moved inbox payload: %w", err)
+		}
+		if (c.Directory && !info.IsDir()) || (!c.Directory && !info.Mode().IsRegular()) {
+			return false, fmt.Errorf("invalid moved inbox payload %s", dest)
+		}
+		return true, syncMovedClaim(ctx, claimDir, staged)
+	}
+	if err != nil {
+		return false, err
+	}
+	if (c.Directory && !info.IsDir()) || (!c.Directory && !info.Mode().IsRegular()) {
+		return false, fmt.Errorf("invalid claimed inbox payload %s", source)
+	}
+	if err := removeCopiedTree(staged); err != nil {
+		return false, err
+	}
+	if !c.Directory {
+		if err := ensureDir(staged); err != nil {
+			return false, err
+		}
+	}
+	c.Moving = true
+	c.Validated = false
+	if err := writeJSON(filepath.Join(claimDir, "claim.json"), c); err != nil {
+		return false, err
+	}
+	if err := renameNoReplace(source, dest); err == nil {
+		return true, syncMovedClaim(ctx, claimDir, staged)
+	} else if !errors.Is(err, unix.EXDEV) {
+		return false, fmt.Errorf("move inbox payload into local intake: %w", err)
+	}
+	if c.Directory {
+		err = copyProject(ctx, source, dest, false)
+	} else {
+		err = copyProjectFile(ctx, source, dest, info)
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, errors.Join(syncDir(staged), syncDir(filepath.Dir(staged)))
+}
+
+func syncMovedClaim(ctx context.Context, claimDir, staged string) error {
+	if err := syncProject(ctx, staged); err != nil {
+		return err
+	}
+	if err := syncDir(filepath.Dir(staged)); err != nil {
+		return err
+	}
+	return syncDir(claimDir)
 }
 
 func (w worker) retireClaim(dir string) error {

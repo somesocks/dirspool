@@ -14,13 +14,18 @@ import (
 )
 
 func TestRestartFinishesJobPublication(t *testing.T) {
-	for _, phase := range []string{"after-result", "before-handoff", "queued", "after-partial-copy", "after-commit", "after-outbox-removal", "after-retirement"} {
+	for _, phase := range []string{"after-result", "before-handoff", "queued", "interrupted-status-write", "prepared-move", "after-atomic-commit", "after-atomic-removal", "after-partial-copy", "after-commit", "after-outbox-removal", "after-retirement"} {
 		t.Run(phase, func(t *testing.T) {
 			root, p := submission(t)
 			w := worker{layout: testLayout(t, root), limits: serialLimits, diagnostics: io.Discard, runner: succeedRunner}
+			submitted, err := os.Stat(filepath.Join(w.inbox, "example"))
+			if err != nil {
+				t.Fatal(err)
+			}
 			if err := w.registerOne("example"); err != nil {
 				t.Fatal(err)
 			}
+			assertSameFile(t, submitted, p.dir)
 			j, err := w.discoverJob(t.Context(), p.project)
 			if err != nil {
 				t.Fatal(err)
@@ -35,6 +40,10 @@ func TestRestartFinishesJobPublication(t *testing.T) {
 			}
 			result := filepath.Join(p.attempt, "result.json")
 			before, err := os.ReadFile(result)
+			if err != nil {
+				t.Fatal(err)
+			}
+			original, err := os.Stat(result)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -60,7 +69,28 @@ func TestRestartFinishesJobPublication(t *testing.T) {
 					t.Fatal(err)
 				}
 				assertAbsent(t, p.dir)
-				if phase != "queued" {
+				switch phase {
+				case "queued":
+				case "interrupted-status-write":
+					if err := os.WriteFile(filepath.Join(dir, ".write-interrupted"), []byte(`{"state":`), 0600); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(filepath.Join(dir, "project", ".write-user-file"), []byte("user data"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "prepared-move", "after-atomic-commit", "after-atomic-removal":
+					if err := w.prepareDeliveryMove(t.Context(), r); err != nil {
+						t.Fatal(err)
+					}
+					assertAbsent(t, filepath.Join(dir, "delivery.json"))
+					if phase != "prepared-move" {
+						if err := renameNoReplace(dir, final); err != nil {
+							t.Fatal(err)
+						}
+					} else if got := spoolStatus(t, root); !strings.Contains(got, "awaiting outbox delivery") || !strings.Contains(got, "Completed (0)") {
+						t.Fatalf("prepared delivery status: %s", got)
+					}
+				default:
 					if err := w.copyToOutbox(t.Context(), stage, r); err != nil {
 						t.Fatal(err)
 					}
@@ -84,12 +114,12 @@ func TestRestartFinishesJobPublication(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if phase == "after-outbox-removal" || phase == "after-retirement" {
+			if phase == "after-outbox-removal" || phase == "after-retirement" || phase == "after-atomic-removal" {
 				if err := os.RemoveAll(final); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if phase != "after-commit" {
+			if phase != "after-commit" && phase != "after-atomic-commit" {
 				assertAbsent(t, final)
 			}
 			if err := runUntilEmpty(t.Context(), root, io.Discard, serialLimits, neverRun(t)); err != nil {
@@ -98,15 +128,27 @@ func TestRestartFinishesJobPublication(t *testing.T) {
 			assertAbsent(t, dir)
 			assertAbsent(t, p.dir)
 			assertAbsent(t, retired)
-			if phase == "after-retirement" {
+			if phase == "after-retirement" || phase == "after-atomic-removal" {
 				assertAbsent(t, final) // Cleanup never republishes a retrieved completion.
 				return
 			}
 			assertCompletion(t, root, p.id, "succeeded")
+			assertAbsent(t, filepath.Join(final, ".write-interrupted"))
+			if phase == "interrupted-status-write" {
+				if data, err := os.ReadFile(filepath.Join(final, "project", ".write-user-file")); err != nil || string(data) != "user data" {
+					t.Fatalf("user file = %q, %v; want preserved contents", data, err)
+				}
+			}
+			assertAbsent(t, filepath.Join(final, "delivery.json"))
 			assertAbsent(t, filepath.Join(archivedTask(p).meta, "status.json"))
-			after, err := os.ReadFile(filepath.Join(archivedTask(p).attempt, "result.json"))
+			archived := filepath.Join(archivedTask(p).attempt, "result.json")
+			after, err := os.ReadFile(archived)
 			if err != nil || string(after) != string(before) {
 				t.Fatalf("restart changed the attempt result: %v", err)
+			}
+			if phase != "after-commit" {
+				assertSameFile(t, original, archived)
+				assertSameFile(t, submitted, filepath.Join(final, "project"))
 			}
 		})
 	}

@@ -1,9 +1,11 @@
 package spool
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 )
@@ -25,14 +27,45 @@ func ensureDir(path string) error {
 	return syncDir(filepath.Dir(path))
 }
 
-func syncDir(path string) error {
-	dir, err := os.Open(path)
+func syncDir(path string) error { return syncPath(path) }
+
+func syncPath(path string) error {
+	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
-	err = dir.Sync()
-	return errors.Join(err, dir.Close())
+	return errors.Join(f.Sync(), f.Close())
 }
+
+// A rename preserves the existing inodes but does not flush their data.
+// Keep the same durability and tree restrictions as a staged copy.
+func syncProject(ctx context.Context, root string) error {
+	mount, err := mountIdentity(filepath.Dir(root))
+	if err != nil {
+		return err
+	}
+	return filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		switch mode := entry.Type(); {
+		case mode&os.ModeSymlink != 0:
+			return nil
+		case mode.IsDir(), mode.IsRegular():
+			if err := checkMount(path, mount); err != nil {
+				return err
+			}
+			return syncPath(path)
+		default:
+			return fmt.Errorf("unsupported file type at %s", path)
+		}
+	})
+}
+
+const jsonTempPrefix = ".write-"
 
 func writeJSON(path string, value any) error {
 	return commitJSON(path, value, os.Rename)
@@ -40,7 +73,7 @@ func writeJSON(path string, value any) error {
 
 func commitJSON(path string, value any, rename func(string, string) error) error {
 	parent := filepath.Dir(path)
-	tmp, err := os.CreateTemp(parent, ".write-*")
+	tmp, err := os.CreateTemp(parent, jsonTempPrefix+"*")
 	if err != nil {
 		return err
 	}
