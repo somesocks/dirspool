@@ -30,7 +30,7 @@ func TestInboxUnavailableOnRestartDrainsAcceptedWork(t *testing.T) {
 			if err := os.WriteFile(later, []byte(definition), 0644); err != nil {
 				t.Fatal(err)
 			}
-			claim, err := w.stageClaim(id, later, false)
+			claim, err := w.stageClaim(later, testClaimTime())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -38,7 +38,7 @@ func TestInboxUnavailableOnRestartDrainsAcceptedWork(t *testing.T) {
 			if err := os.Mkdir(w.inboxTrash, 0755); err != nil {
 				t.Fatal(err)
 			}
-			if err := w.finishClaim(t.Context(), id, claim); !w.inboxUnavailable(err) {
+			if err := w.finishClaim(t.Context(), claim); !w.inboxUnavailable(err) {
 				t.Fatalf("finish claim error = %v; want inbox retirement error", err)
 			}
 			if present, err := existingDir(w.intakeGate(id)); err != nil || !present {
@@ -88,7 +88,7 @@ func TestInboxUnavailableOnRestartDrainsAcceptedWork(t *testing.T) {
 				t.Fatalf("started %d attempts; want %d", calls, wantCalls)
 			}
 			assertCompletion(t, root, id, outcome)
-			assertAbsent(t, filepath.Join(w.claims, id))
+			assertAbsent(t, filepath.Join(w.claims, claim.Token))
 			assertAbsent(t, w.intakeGate(id))
 		})
 	}

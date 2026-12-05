@@ -379,7 +379,11 @@ func testLayout(t *testing.T, root string) layout {
 	if err := l.prepareWorkerDir(); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{l.inbox, l.outbox, l.outtake} {
+	l, err := l.initializeWorker()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{l.inbox, l.outbox} {
 		if err := ensureDir(dir); err != nil {
 			t.Fatal(err)
 		}

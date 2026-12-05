@@ -27,7 +27,15 @@ func WriteStatus(root string, out io.Writer) error {
 	if !info.IsDir() {
 		return fmt.Errorf("%s is not a spool directory", root)
 	}
-	rows, err := layoutAt(root).statusRows()
+	l := layoutAt(root)
+	id, err := l.loadWorkerID()
+	if err != nil {
+		return err
+	}
+	if id != "" {
+		l = l.withWorkerID(id)
+	}
+	rows, err := l.statusRows()
 	if err != nil {
 		return err
 	}
@@ -56,9 +64,12 @@ func (l layout) statusRows() ([]statusRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	claims, err := readOptionalDir(l.claims)
-	if err != nil {
-		return nil, err
+	var claims []os.DirEntry
+	if l.workerID != "" {
+		claims, err = readOptionalDir(l.claims)
+		if err != nil {
+			return nil, err
+		}
 	}
 	intake, err := readOptionalDir(l.intake)
 	if err != nil {
@@ -94,7 +105,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 	}
 	for _, entry := range outbox {
 		id := entry.Name()
-		if !entry.IsDir() || id == metadataDir || known[id] {
+		if !entry.IsDir() || isMetadataDir(id) || known[id] {
 			continue
 		}
 		row, found, err := l.inspectCompletion(id)
@@ -124,26 +135,35 @@ func (l layout) statusRows() ([]statusRow, error) {
 		rows = append(rows, row)
 	}
 	for _, entry := range claims {
-		id := entry.Name()
-		if !entry.IsDir() || known[id] {
+		token := entry.Name()
+		if !entry.IsDir() {
 			continue
 		}
-		dir := filepath.Join(l.claims, id)
-		var claim inboxClaim
-		if err := readJSON(filepath.Join(dir, "claim.json"), &claim); errors.Is(err, os.ErrNotExist) {
+		dir := filepath.Join(l.claims, token)
+		claim, err := readClaim(dir)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
 		} else if err != nil {
 			return nil, err
 		}
-		if present, err := entryExists(claim.payload(dir)); err != nil {
+		info, err := os.Lstat(claimPayload(dir))
+		if errors.Is(err, os.ErrNotExist) && !claim.Moving {
+			continue
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return nil, err
-		} else if present || claim.Moving {
-			known[id] = true
-			rows = append(rows, statusRow{
-				jobStatus: jobStatus{JobID: id, State: "pending"},
-				path:      filepath.Join("inbox", metadataDir, outgoingDir, id), hint: "awaiting intake",
-			})
 		}
+		id, err := claim.identify(info)
+		if err != nil {
+			return nil, err
+		}
+		if known[id] {
+			continue
+		}
+		known[id] = true
+		rows = append(rows, statusRow{
+			jobStatus: jobStatus{JobID: id, State: "pending"},
+			path:      filepath.Join("inbox", metadataDir, l.workerID, outgoingDir, token), hint: "awaiting intake",
+		})
 	}
 	for _, entry := range intake {
 		id := entry.Name()
@@ -164,7 +184,7 @@ func (l layout) statusRows() ([]statusRow, error) {
 		}
 	}
 	for _, entry := range inbox {
-		if _, ok := submissionName(entry.Name(), entry.Type()); !ok || entry.Name() == metadataDir {
+		if _, ok := submissionName(entry.Name(), entry.Type()); !ok || isMetadataDir(entry.Name()) {
 			continue
 		}
 		// Intake may already have moved a submission seen in the first scan.

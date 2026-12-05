@@ -36,8 +36,9 @@ func Run(ctx context.Context, path string, diagnostics io.Writer, limits resourc
 	}
 	defer func() { err = errors.Join(err, runner.Close()) }()
 
-	if err := ensureDir(l.outtake); err != nil {
-		return err
+	l, err = l.initializeWorker()
+	if err != nil {
+		return fmt.Errorf("initialize worker: %w", err)
 	}
 	w := worker{layout: l, diagnostics: diagnostics, limits: limits, runner: runner}
 	if err := w.recoverStartup(ctx); err != nil {
@@ -119,7 +120,7 @@ func (w worker) register(ctx context.Context, previous map[string]error) (map[st
 			return previous, err
 		}
 		name := entry.Name()
-		if _, ok := submissionName(name, entry.Type()); !ok || name == metadataDir {
+		if _, ok := submissionName(name, entry.Type()); !ok || isMetadataDir(name) {
 			continue
 		}
 		if err := w.registerSubmission(ctx, name); err != nil {
@@ -164,11 +165,11 @@ func (w worker) registerSubmission(ctx context.Context, name string) error {
 	if clock == nil {
 		clock = now
 	}
-	id := jobIDAtClaim(base, clock())
-	if err := w.checkJobID(id); err != nil {
+	at := clock()
+	if err := w.checkJobID(jobIDAtClaim(base, at)); err != nil {
 		return err
 	}
-	return w.claimSubmission(ctx, id, source, info.IsDir())
+	return w.claimSubmission(ctx, source, at)
 }
 
 func jobIDAtClaim(name string, at time.Time) string {

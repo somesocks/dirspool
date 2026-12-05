@@ -64,7 +64,9 @@ spool/
 
 If the inbox is unavailable, the worker pauses intake and keeps running accepted jobs. If delivery fails, the worker keeps the project locally and other jobs keep running. Retrying delivery doesn’t rerun the job. The outbox holds the completed project itself, not a link back to the worker.
 
-You can mount `spool/inbox`, `spool/processing`, and `spool/outbox` on separate filesystems. Keep `processing/` on a local filesystem and don’t replace the mounts during use or recovery. Leave `.dirspool/` directories to the worker. See the [filesystem protocol](docs/dirspool-spec.md#3-filesystem-submission-and-identity) for details.
+You can mount `spool/inbox`, `spool/processing`, and `spool/outbox` on separate filesystems. Workers can share an inbox and outbox, but each needs its own local `processing/` directory. Only the worker that claims a job can recover it, using that same processing directory.
+
+Don’t replace mounts during use or recovery, and leave `.dirspool/` directories to the worker. See the [filesystem protocol](docs/dirspool-spec.md#3-filesystem-submission-and-identity) for filesystem requirements.
 
 ## Job definition
 

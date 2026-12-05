@@ -52,7 +52,16 @@ func Retry(ctx context.Context, root, id string) (string, error) {
 		return "", err
 	}
 	name := strings.TrimPrefix(filepath.Base(stage), ".")
-	if err := renameNoReplace(copyPath, filepath.Join(l.inbox, name)); err != nil {
+	dest := filepath.Join(l.inbox, name)
+	if present, err := entryExists(dest); err != nil || present {
+		if err == nil {
+			err = os.ErrExist
+		}
+		return "", fmt.Errorf("publish retry to inbox/%s: %w", name, err)
+	}
+	// The generated destination is new. Ordinary rename works on shared
+	// mounts and cannot clobber another nonempty project directory.
+	if err := os.Rename(copyPath, dest); err != nil {
 		return "", fmt.Errorf("publish retry to inbox/%s: %w", name, err)
 	}
 	if err := errors.Join(syncDir(l.inbox), syncDir(stage)); err != nil {

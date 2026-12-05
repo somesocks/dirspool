@@ -163,7 +163,9 @@ func (l layout) deliver(ctx context.Context, id string) error {
 		if err := ctx.Err(); err != nil {
 			return errors.Join(err, removeCopiedTree(stage))
 		}
-		if err := renameNoReplace(stage, final); err != nil {
+		// A completed entry is a nonempty directory. Ordinary directory
+		// rename on the outbox mount cannot overwrite another completion.
+		if err := os.Rename(stage, final); err != nil {
 			return errors.Join(publishRenameError(id, err), removeCopiedTree(stage))
 		}
 	}
@@ -215,7 +217,7 @@ func (l layout) prepareDeliveryMove(ctx context.Context, r jobStatus) error {
 }
 
 func publishRenameError(id string, err error) error {
-	if errors.Is(err, os.ErrExist) {
+	if errors.Is(err, os.ErrExist) || errors.Is(err, unix.ENOTEMPTY) {
 		return fmt.Errorf("publish outbox/%s: job ID collision: %w", id, err)
 	}
 	return fmt.Errorf("publish outbox/%s: %w", id, err)
@@ -254,11 +256,10 @@ func (l layout) copyToOutbox(ctx context.Context, stage string, r jobStatus) err
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := ensureDir(filepath.Dir(l.outboxStage)); err != nil {
-		return err
-	}
-	if err := ensureDir(l.outboxStage); err != nil {
-		return err
+	for _, dir := range []string{filepath.Join(l.outbox, metadataDir), filepath.Dir(l.outboxStage), l.outboxStage} {
+		if err := ensureDir(dir); err != nil {
+			return err
+		}
 	}
 	if err := removeCopiedTree(stage); err != nil {
 		return err

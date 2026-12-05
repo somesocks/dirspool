@@ -57,8 +57,9 @@ id=${job##*/}
 [ -f "$job/job.yaml" ] && [ ! -e "$spool/inbox/example" ] || fail 'worker did not transfer the submission to processing'
 [ ! -e "$spool/outbox/$id" ] || fail 'partial completion was visible'
 [ -f "$spool/processing/.dirspool/worker.lock" ] || fail 'worker lock is missing from processing'
+worker_id=$(cat "$spool/processing/.dirspool/worker-id") || fail 'worker ID is missing from processing'
 [ ! -e "$spool/.dirspool" ] || fail 'worker created state at the spool root'
-[ -d "$spool/inbox/.dirspool/outgoing" ] || fail 'inbox claim directory is missing'
+[ -d "$spool/inbox/.dirspool/$worker_id/outgoing" ] || fail 'worker inbox claim directory is missing'
 [ -d "$spool/processing/.dirspool/incoming" ] || fail 'processing staging directory is missing'
 # Block the final commit after execution. Removing this foreign entry must
 # let restart finish the saved attempt's publication without running it again.
@@ -86,11 +87,11 @@ rmdir "$spool/outbox/$id"
 dirspool run "$spool" --until-empty --max-memory=1GiB || fail 'restart did not deliver the completed project'
 [ ! -e "$spool/processing/.dirspool/outgoing/$id" ] || fail 'worker left a copy in processing outgoing'
 if [ "$outbox_mounted" = yes ]; then
-    [ -d "$spool/outbox/.dirspool/incoming" ] || fail 'cross-mount delivery did not stage a copy'
+    [ -d "$spool/outbox/.dirspool/$worker_id/incoming" ] || fail 'cross-mount delivery did not stage a copy'
     trash="$spool/processing/.dirspool/trash"
     [ -d "$trash" ] && [ -z "$(ls -A "$trash")" ] || fail 'cross-mount delivery did not clean up processing trash'
 else
-    [ ! -e "$spool/outbox/.dirspool/incoming" ] || fail 'same-filesystem delivery staged a copy'
+    [ ! -e "$spool/outbox/.dirspool/$worker_id/incoming" ] || fail 'same-filesystem delivery staged a copy'
     [ ! -e "$spool/processing/.dirspool/trash" ] || fail 'same-filesystem delivery used processing trash'
 fi
 [ -d "$spool/outbox/$id/project" ] && [ ! -L "$spool/outbox/$id/project" ] || fail 'outbox does not own the project'

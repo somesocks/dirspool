@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"time"
 
 	"dirspool/internal/job"
 	"golang.org/x/sys/unix"
@@ -15,49 +16,99 @@ import (
 const intakeReceipt = "intake.json"
 
 type inboxClaim struct {
-	Token     string `json:"token"`
-	Directory bool   `json:"directory"`
-	Moving    bool   `json:"moving,omitempty"`    // The payload may already be in local intake.
-	Validated bool   `json:"validated,omitempty"` // A moved payload may now contain our metadata.
+	Token     string    `json:"token"`
+	Name      string    `json:"name"`
+	ClaimedAt time.Time `json:"claimed_at"`
+	Directory bool      `json:"directory,omitempty"` // Authoritative once Moving is set.
+	Moving    bool      `json:"moving,omitempty"`    // The payload may already be in local intake.
+	Validated bool      `json:"validated,omitempty"` // A moved payload may now contain our metadata.
 }
 
-func (c inboxClaim) payload(dir string) string {
-	if c.Directory {
-		return filepath.Join(dir, "project")
+func claimPayload(dir string) string { return filepath.Join(dir, "payload") }
+
+func readClaim(dir string) (inboxClaim, error) {
+	var c inboxClaim
+	if err := readJSON(filepath.Join(dir, "claim.json"), &c); err != nil {
+		return c, err
 	}
-	return filepath.Join(dir, "job.yaml")
+	if c.Token != filepath.Base(dir) || !validJobID(c.Token) || !validJobID(c.Name) || c.ClaimedAt.IsZero() || (c.Validated && !c.Moving) {
+		return c, fmt.Errorf("invalid inbox claim record at %s", dir)
+	}
+	return c, nil
 }
 
-func (w worker) claimSubmission(ctx context.Context, id, source string, directory bool) error {
-	c, err := w.stageClaim(id, source, directory)
-	if err != nil {
+// Derive the public ID from the actual claimed entry. Another worker and a
+// producer may have removed and reused the visible name since the scan.
+func (c *inboxClaim) identify(info os.FileInfo) (string, error) {
+	mode := os.FileMode(0)
+	if info != nil {
+		mode = info.Mode()
+		if c.Moving && c.Directory != info.IsDir() {
+			return "", fmt.Errorf("claimed submission %q changed type", c.Name)
+		}
+		c.Directory = info.IsDir()
+	} else if c.Directory {
+		mode = os.ModeDir
+	}
+	base, ok := submissionName(c.Name, mode)
+	if !ok {
+		return "", fmt.Errorf("claimed entry %q is not a submission", c.Name)
+	}
+	return jobIDAtClaim(base, c.ClaimedAt), nil
+}
+
+func (w worker) claimSubmission(ctx context.Context, source string, at time.Time) error {
+	c, err := w.stageClaim(source, at)
+	if err != nil || c.Token == "" {
 		return err
 	}
-	return w.finishClaim(ctx, id, c)
+	return w.finishClaim(ctx, c)
 }
 
-func (w worker) stageClaim(id, source string, directory bool) (inboxClaim, error) {
-	if err := ensureDir(filepath.Dir(w.claims)); err != nil {
-		return inboxClaim{}, err
+// A zero claim with no error means the visible submission was already taken.
+func (w worker) stageClaim(source string, at time.Time) (inboxClaim, error) {
+	for _, dir := range []string{filepath.Join(w.inbox, metadataDir), filepath.Dir(w.claims), w.claims} {
+		if err := ensureDir(dir); err != nil {
+			return inboxClaim{}, err
+		}
 	}
-	if err := ensureDir(w.claims); err != nil {
-		return inboxClaim{}, err
-	}
-	dir := filepath.Join(w.claims, id)
+	c := inboxClaim{Token: rand.Text(), Name: filepath.Base(source), ClaimedAt: at.UTC()}
+	dir := filepath.Join(w.claims, c.Token)
 	if err := os.Mkdir(dir, 0755); err != nil {
 		return inboxClaim{}, err
 	}
 	if err := syncDir(w.claims); err != nil {
 		return inboxClaim{}, err
 	}
-	c := inboxClaim{Token: rand.Text(), Directory: directory}
 	if err := writeJSON(filepath.Join(dir, "claim.json"), c); err != nil {
 		return inboxClaim{}, err
 	}
-	if err := renameNoReplace(source, c.payload(dir)); err != nil {
-		return inboxClaim{}, &inboxIOError{fmt.Errorf("claim inbox submission: %w", err)}
+	won, err := renameInboxPayload(source, claimPayload(dir), os.Rename)
+	if err != nil {
+		return inboxClaim{}, err // Leave the wrapper for intake recovery.
+	}
+	if !won {
+		return inboxClaim{}, w.retireClaim(dir)
 	}
 	return c, nil
+}
+
+// dest is inside a newly created private wrapper. Nobody else can publish
+// there, so ordinary atomic rename is sufficient even on a shared mount.
+func renameInboxPayload(source, dest string, rename func(string, string) error) (bool, error) {
+	renameErr := rename(source, dest)
+	if renameErr == nil {
+		return true, nil
+	}
+	if present, err := entryExists(dest); err != nil {
+		return false, &inboxIOError{fmt.Errorf("check outcome of inbox claim: %w", errors.Join(renameErr, err))}
+	} else if present {
+		return true, nil // The server performed the rename despite the error.
+	}
+	if errors.Is(renameErr, os.ErrNotExist) {
+		return false, nil
+	}
+	return false, &inboxIOError{fmt.Errorf("claim inbox submission: %w", renameErr)}
 }
 
 func (w worker) resumeClaims(ctx context.Context) error {
@@ -75,31 +126,26 @@ func (w worker) resumeClaims(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		id := entry.Name()
-		if !entry.IsDir() || !validJobID(id) {
-			return fmt.Errorf("invalid inbox claim %q", id)
+		token := entry.Name()
+		if !entry.IsDir() || !validJobID(token) {
+			return fmt.Errorf("invalid inbox claim %q", token)
 		}
-		dir := filepath.Join(w.claims, id)
-		var c inboxClaim
-		if err := readJSON(filepath.Join(dir, "claim.json"), &c); err != nil {
+		dir := filepath.Join(w.claims, token)
+		c, err := readClaim(dir)
+		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
 			// No file can have been claimed before its record was durable.
-			for _, name := range []string{"project", "job.yaml"} {
-				if exists, err := entryExists(filepath.Join(dir, name)); err != nil || exists {
-					return errors.Join(errors.New("inbox claim has no record"), err)
-				}
+			if exists, err := entryExists(claimPayload(dir)); err != nil || exists {
+				return errors.Join(errors.New("inbox claim has no record"), err)
 			}
 			if err := w.retireClaim(dir); err != nil {
 				return err
 			}
 			continue
 		}
-		if !validJobID(c.Token) {
-			return fmt.Errorf("invalid inbox claim token for %s", id)
-		}
-		if exists, err := entryExists(c.payload(dir)); err != nil {
+		if exists, err := entryExists(claimPayload(dir)); err != nil {
 			return err
 		} else if !exists && !c.Moving {
 			if err := w.retireClaim(dir); err != nil {
@@ -107,18 +153,24 @@ func (w worker) resumeClaims(ctx context.Context) error {
 			}
 			continue
 		}
-		if err := w.finishClaim(ctx, id, c); err != nil {
-			return fmt.Errorf("finish inbox claim %s: %w", id, err)
+		if err := w.finishClaim(ctx, c); err != nil {
+			return fmt.Errorf("finish inbox claim %s: %w", token, err)
 		}
 	}
 	return nil
 }
 
-func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error {
-	dir := filepath.Join(w.claims, id)
-	if present, err := entryExists(c.payload(dir)); err != nil {
+func (w worker) finishClaim(ctx context.Context, c inboxClaim) error {
+	dir := filepath.Join(w.claims, c.Token)
+	info, err := os.Lstat(claimPayload(dir))
+	if err != nil && !(c.Moving && errors.Is(err, os.ErrNotExist)) {
 		return err
-	} else if present {
+	}
+	id, err := c.identify(info)
+	if err != nil {
+		return err
+	}
+	if info != nil {
 		// Make the initial inbox claim durable before advancing it. If the
 		// payload already moved to intake, sync that destination first.
 		if err := syncDir(dir); err != nil {
@@ -142,7 +194,7 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 		if err := syncDir(w.intake); err != nil {
 			return err
 		}
-		return w.finishClaimRetirement(id)
+		return w.finishClaimRetirement(dir, id)
 	}
 	if exists, err := existingDir(filepath.Join(w.deliveryDir(id), "project")); err != nil {
 		return err
@@ -151,7 +203,7 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 		if err != nil || r.TransferID != c.Token || r.Outcome != "rejected" {
 			return fmt.Errorf("%s: job ID collision", deliveryPath(id))
 		}
-		return w.finishClaimRetirement(id)
+		return w.finishClaimRetirement(dir, id)
 	}
 	if err := ensureDir(w.intake); err != nil {
 		return err
@@ -212,11 +264,11 @@ func (w worker) finishClaim(ctx context.Context, id string, c inboxClaim) error 
 			return err
 		}
 	}
-	return w.finishClaimRetirement(id)
+	return w.finishClaimRetirement(dir, id)
 }
 
-func (w worker) finishClaimRetirement(id string) error {
-	if err := w.retireClaim(filepath.Join(w.claims, id)); err != nil {
+func (w worker) finishClaimRetirement(dir, id string) error {
+	if err := w.retireClaim(dir); err != nil {
 		return err
 	}
 	return w.releaseIntakeGate(id)
@@ -229,12 +281,17 @@ func stageClaimProject(ctx context.Context, claimDir, staged string, c *inboxCla
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
-	source := c.payload(claimDir)
+	source := claimPayload(claimDir)
+	info, err := os.Lstat(source)
+	if err == nil {
+		if _, err := c.identify(info); err != nil {
+			return false, err
+		}
+	}
 	dest := staged
 	if !c.Directory {
 		dest = filepath.Join(staged, "job.yaml")
 	}
-	info, err := os.Lstat(source)
 	if errors.Is(err, os.ErrNotExist) && c.Moving {
 		info, err = os.Lstat(dest)
 		if err != nil {
@@ -296,7 +353,15 @@ func syncMovedClaim(ctx context.Context, claimDir, staged string) error {
 func (w worker) retireClaim(dir string) error {
 	// Rename before deleting, so a partially deleted claim is never read
 	// as an uncommitted submission on restart.
-	if err := renameNoReplace(dir, w.inboxTrash); err != nil {
+	// This slot is private to the worker. Never replace a previous claim
+	// left there, even if its deletion got as far as emptying the directory.
+	if exists, err := entryExists(w.inboxTrash); err != nil || exists {
+		if err == nil {
+			err = fmt.Errorf("%s already exists", w.inboxTrash)
+		}
+		return &inboxIOError{err}
+	}
+	if err := os.Rename(dir, w.inboxTrash); err != nil {
 		return &inboxIOError{fmt.Errorf("retire inbox claim: %w", err)}
 	}
 	return w.cleanInboxTrash()

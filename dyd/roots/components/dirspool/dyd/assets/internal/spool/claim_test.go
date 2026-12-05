@@ -18,12 +18,12 @@ func TestResumeInboxClaim(t *testing.T) {
 			w := worker{layout: testLayout(t, root), limits: serialLimits, diagnostics: io.Discard}
 			const definition = "command: [echo, hello]\n"
 			source, id := createJobFile(t, w.layout, definition)
-			claim, err := w.stageClaim(id, source, false)
+			claim, err := w.stageClaim(source, testClaimTime())
 			if err != nil {
 				t.Fatal(err)
 			}
-			claimDir := filepath.Join(w.claims, id)
-			trash := filepath.Join(w.inbox, metadataDir, "trash")
+			claimDir := filepath.Join(w.claims, claim.Token)
+			trash := filepath.Join(w.inbox, metadataDir, w.workerID, "trash")
 			if phase == "partial-copy" {
 				partial := filepath.Join(w.intake, id)
 				if err := os.MkdirAll(partial, 0755); err != nil {
@@ -32,7 +32,7 @@ func TestResumeInboxClaim(t *testing.T) {
 				if err := os.WriteFile(filepath.Join(partial, "job.yaml"), []byte("command:"), 0644); err != nil {
 					t.Fatal(err)
 				}
-				if got := spoolStatus(t, root); !strings.Contains(got, "Pending (1)") || !strings.Contains(got, "inbox/.dirspool/outgoing/") {
+				if got := spoolStatus(t, root); !strings.Contains(got, "Pending (1)") || !strings.Contains(got, "inbox/.dirspool/"+w.workerID+"/outgoing/"+claim.Token) {
 					t.Fatalf("interrupted claim status: %s", got)
 				}
 			} else {
@@ -124,20 +124,20 @@ func TestResumeMovedInboxClaim(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				c, err := w.stageClaim(id, source, directory)
+				c, err := w.stageClaim(source, testClaimTime())
 				if err != nil {
 					t.Fatal(err)
 				}
 				if err := ensureDir(w.intake); err != nil {
 					t.Fatal(err)
 				}
-				dir := filepath.Join(w.claims, id)
+				dir := filepath.Join(w.claims, c.Token)
 				staged := newProject(w.intake, id)
 				moved, err := stageClaimProject(t.Context(), dir, staged.dir, &c)
 				if err != nil || !moved {
 					t.Fatalf("stageClaimProject: moved=%t, err=%v", moved, err)
 				}
-				assertAbsent(t, c.payload(dir))
+				assertAbsent(t, claimPayload(dir))
 				assertSameFile(t, original, filepath.Join(staged.dir, "job.yaml"))
 				if phase != "moved" {
 					c.Validated = true
@@ -185,7 +185,7 @@ func TestResumeRejectedClaimAfterOuttakeHandoff(t *testing.T) {
 	w := worker{layout: testLayout(t, root), diagnostics: io.Discard, limits: serialLimits}
 	const definition = "command: []\n"
 	source, id := createJobFile(t, w.layout, definition)
-	claim, err := w.stageClaim(id, source, false)
+	claim, err := w.stageClaim(source, testClaimTime())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,7 +210,7 @@ func TestResumeRejectedClaimAfterOuttakeHandoff(t *testing.T) {
 	if got := assertCompletion(t, root, id, "rejected"); got.TransferID != claim.Token {
 		t.Fatalf("restart replaced the queued rejection: %+v", got)
 	}
-	assertAbsent(t, filepath.Join(w.claims, id))
+	assertAbsent(t, filepath.Join(w.claims, claim.Token))
 	assertAbsent(t, w.deliveryDir(id))
 }
 

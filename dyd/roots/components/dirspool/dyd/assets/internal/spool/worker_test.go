@@ -38,7 +38,8 @@ func runWithRunner(ctx context.Context, path string, diagnostics io.Writer, limi
 		return err
 	}
 	defer lock.Close()
-	if err := ensureDir(l.outtake); err != nil {
+	l, err = l.initializeWorker()
+	if err != nil {
 		return err
 	}
 	w := worker{layout: l, diagnostics: diagnostics, limits: limits, runner: runner, claimClock: testClaimTime}

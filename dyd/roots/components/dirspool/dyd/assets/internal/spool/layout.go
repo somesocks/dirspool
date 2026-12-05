@@ -20,6 +20,7 @@ type layout struct {
 	meta, intake, intakePending        string
 	claims, inboxTrash                 string
 	outboxStage, processingTrash       string
+	workerID                           string
 }
 
 func layoutAt(root string) layout {
@@ -31,9 +32,17 @@ func layoutFor(inbox, processing, outbox string) layout {
 	return layout{
 		inbox: inbox, processing: processing, outbox: outbox, outtake: filepath.Join(meta, outgoingDir),
 		meta: meta, intake: filepath.Join(meta, incomingDir), intakePending: filepath.Join(meta, "intake-pending"),
-		claims: filepath.Join(inbox, metadataDir, outgoingDir), inboxTrash: filepath.Join(inbox, metadataDir, trashDir),
-		outboxStage: filepath.Join(outbox, metadataDir, incomingDir), processingTrash: filepath.Join(meta, trashDir),
+		processingTrash: filepath.Join(meta, trashDir),
 	}
+}
+
+func (l layout) withWorkerID(id string) layout {
+	l.workerID = id
+	inboxState := filepath.Join(l.inbox, metadataDir, id)
+	l.claims = filepath.Join(inboxState, outgoingDir)
+	l.inboxTrash = filepath.Join(inboxState, trashDir)
+	l.outboxStage = filepath.Join(l.outbox, metadataDir, id, incomingDir)
+	return l
 }
 
 // prepareWorkerDir creates only the directories needed to acquire the lock.

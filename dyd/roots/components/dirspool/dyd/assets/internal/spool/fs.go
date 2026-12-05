@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -72,15 +73,21 @@ func writeJSON(path string, value any) error {
 }
 
 func commitJSON(path string, value any, rename func(string, string) error) error {
+	return commitFile(path, rename, func(out io.Writer) error {
+		enc := json.NewEncoder(out)
+		enc.SetIndent("", "  ")
+		return enc.Encode(value)
+	})
+}
+
+func commitFile(path string, rename func(string, string) error, write func(io.Writer) error) error {
 	parent := filepath.Dir(path)
 	tmp, err := os.CreateTemp(parent, jsonTempPrefix+"*")
 	if err != nil {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	enc := json.NewEncoder(tmp)
-	enc.SetIndent("", "  ")
-	err = enc.Encode(value)
+	err = write(tmp)
 	if err == nil {
 		err = tmp.Sync()
 	}
